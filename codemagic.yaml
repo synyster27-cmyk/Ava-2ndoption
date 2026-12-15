@@ -1,0 +1,23 @@
+workflows:
+  ava-regression-gated-debug:
+    name: Ava - Regression and Performance Tests then Debug APK
+    max_build_duration: 90
+    instance_type: linux_x2
+    environment:
+      java: 17
+    scripts:
+      - name: Install pinned Gradle, run regression and large-canvas profiling tests, then assemble APK
+        script: |
+          set -euo pipefail
+          GRADLE_VERSION=8.13
+          curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip
+          curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip.sha256" -o /tmp/gradle.zip.sha256
+          EXPECTED_SHA256=$(awk '{print $1}' /tmp/gradle.zip.sha256)
+          echo "$EXPECTED_SHA256  /tmp/gradle.zip" | sha256sum -c -
+          unzip -q /tmp/gradle.zip -d /tmp
+          export PATH="/tmp/gradle-${GRADLE_VERSION}/bin:$PATH"
+          bash scripts/ci-build-debug.sh
+    artifacts:
+      - app/build/outputs/**/*.apk
+      - app/build/reports/tests/**/*.html
+      - app/build/test-results/**/*.xml
