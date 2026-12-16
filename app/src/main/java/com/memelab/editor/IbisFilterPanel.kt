@@ -91,7 +91,7 @@ class IbisFilterPanel(
     private lateinit var tabRow: LinearLayout
     private lateinit var slidersBox: LinearLayout
     private lateinit var collapseButton: FilterActionButton
-    private lateinit var busy: ProgressBar
+    private lateinit var busy: View
     private var controlsCollapsed = false
     /** ibis ✕: leaves Filter mode. Shown while no settings panel is open; hidden when the panel appears. */
     private var exitButton: TextView? = null
@@ -159,7 +159,7 @@ class IbisFilterPanel(
         collapseButton = FilterActionButton(context, FilterActionButton.Symbol.COLLAPSE) { toggleCollapsed() }
         icons.addView(collapseButton, LinearLayout.LayoutParams(dp(52), dp(46)))
         outer.addView(icons, LinearLayout.LayoutParams(dp(52), -2).apply { gravity = Gravity.CENTER_VERTICAL })
-        busy = ProgressBar(context).apply { isIndeterminate = true; visibility = View.GONE }
+        busy = ColorBlast.busyView(context).apply { visibility = View.GONE }
         // MemeCanvasView has a positive elevation (3dp), which draws it ABOVE non-elevated siblings and hid this panel.
         // Lift the panel above it (no shadow, so the translucent sheet looks the same).
         outer.elevation = dp(16).toFloat(); outer.outlineProvider = null
@@ -167,7 +167,7 @@ class IbisFilterPanel(
         overlayFrame.addView(outer, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
             leftMargin = dp(24); rightMargin = 0; bottomMargin = dp(10)
         })
-        overlayFrame.addView(busy, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.END).apply { topMargin = dp(10); rightMargin = dp(10) })
+        overlayFrame.addView(busy, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.TOP or Gravity.END).apply { topMargin = dp(6); rightMargin = dp(6) })
         overlay = outer
 
         // ✕ above the thumbnail strip, bottom-right (like ibis). Cancels the filter and returns to the editor.

@@ -120,6 +120,7 @@ class GalleryActivity : Activity() {
         root.addView(bottomBar, LinearLayout.LayoutParams(-1, dp(56)))
 
         setContentView(root)
+        if (savedInstanceState == null) ColorBlast.playSplash(findViewById(android.R.id.content))
     }
 
     override fun onResume() {

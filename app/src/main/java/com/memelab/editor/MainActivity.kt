@@ -243,37 +243,6 @@ class MainActivity : ComponentActivity() {
         else @Suppress("DEPRECATION") overridePendingTransition(R.anim.gallery_enter, R.anim.editor_exit)
     }
 
-    /** v4_36: "Color blast" Lottie loading screen shown between the gallery and the editor (res/raw/color_blast.json). Loops while the project loads. */
-    private fun showColorBlastLoading(): android.view.ViewGroup {
-        val holder = android.widget.FrameLayout(this).apply {
-            setBackgroundColor(0xFF12141A.toInt())
-            isClickable = true // swallow touches while loading
-            elevation = 100f
-        }
-        val lottie = com.airbnb.lottie.LottieAnimationView(this).apply {
-            setAnimation(R.raw.color_blast)
-            repeatCount = com.airbnb.lottie.LottieDrawable.INFINITE
-            speed = 1.4f
-            scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-        }
-        holder.addView(lottie, android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
-        lottie.setFailureListener { }
-        addContentView(holder, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
-        lottie.playAnimation()
-        return holder
-    }
-
-    /** Fades the loading screen out once the project is loaded (after a short minimum so the blast is seen). */
-    private fun hideColorBlastLoading(holder: android.view.ViewGroup, shownAt: Long) {
-        val wait = (1500L - (android.os.SystemClock.uptimeMillis() - shownAt)).coerceAtLeast(0L)
-        holder.postDelayed({
-            holder.animate().alpha(0f).setDuration(260L).withEndAction {
-                (holder.getChildAt(0) as? com.airbnb.lottie.LottieAnimationView)?.cancelAnimation()
-                (holder.parent as? android.view.ViewGroup)?.removeView(holder)
-            }.start()
-        }, wait)
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val savedUiTheme = getSharedPreferences("ava_ui_v1", MODE_PRIVATE).getInt("app_ui_theme", AppUiTheme.CLASSIC_IBIS)
@@ -726,7 +695,7 @@ class MainActivity : ComponentActivity() {
                     canvasEditorBridge.publishTool()
                     if (name == "eraser") composeEditorState.update { it.copy(activeTool = "eraser", openPopover = EditorPopover.TOOL_PROPERTIES) }
                     if (name == "vector_eraser") composeEditorState.update { it.copy(activeTool = "vector_eraser", openPopover = EditorPopover.TOOL_PROPERTIES) }
-                    if (name == "vector_select") { canvas.vectorVertexEdit = false; composeEditorState.update { it.copy(activeTool = "vector_select", openPopover = EditorPopover.TOOL_PROPERTIES) } }
+                    if (name == "vector_select") { canvas.vectorVertexEdit = false; composeEditorState.update { it.copy(activeTool = "vector_select", openPopover = if (it.openPopover == EditorPopover.TOOL_PROPERTIES) EditorPopover.TOOL_PROPERTIES else null) } }
                     if (name == "vector_vertex_edit") { canvas.vectorVertexEdit = true; composeEditorState.update { it.copy(activeTool = "vector_vertex_edit", openPopover = EditorPopover.TOOL_PROPERTIES) } }
                 }
             },
@@ -751,10 +720,13 @@ class MainActivity : ComponentActivity() {
                 when (action) {
                     0 -> if (canvas.selectVectorLayer(index)) {
                         val tool = composeEditorState.state.activeTool
+                        composeEditorState.update { it.copy(selectionLayerActive = false) }
                         if (!tool.startsWith("vector")) {
+                            val hasShapes = canvas.vectorDocument.layers[index].objects.isNotEmpty()
                             canvas.eraserEnabled = false
-                            canvas.activeTool = CanvasTool.VECTOR_PEN
-                            composeEditorState.update { it.copy(activeTool = "vector_pen") }
+                            canvas.vectorVertexEdit = false
+                            canvas.activeTool = if (hasShapes) CanvasTool.VECTOR_SELECT else CanvasTool.VECTOR_PEN
+                            composeEditorState.update { it.copy(activeTool = if (hasShapes) "vector_select" else "vector_pen") }
                             canvasEditorBridge.publishTool()
                         }
                     }
@@ -1037,12 +1009,7 @@ class MainActivity : ComponentActivity() {
                 if (savedInstanceState == null) window.decorView.post { importPictureIntoNewProject(android.net.Uri.parse(uriText)) }
             }
         }
-        if (savedInstanceState == null && galleryProjectId != null) {
-            // v4_36: show the loading animation first, let it draw a couple of frames, then load the project (which blocks the UI thread).
-            val loading = showColorBlastLoading()
-            val shownAt = android.os.SystemClock.uptimeMillis()
-            window.decorView.post { window.decorView.postDelayed({ loadProject(); hideColorBlastLoading(loading, shownAt) }, 120L) }
-        } else loadProject()
+        loadProject()
     }
 
     private fun importPictureIntoNewProject(uri: android.net.Uri) {

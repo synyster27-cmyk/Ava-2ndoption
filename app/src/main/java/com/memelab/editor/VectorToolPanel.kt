@@ -76,7 +76,6 @@ internal fun VectorToolPanel(tool: String, access: VectorToolAccess, onPickTool:
                     ModeRow("Mode", listOf("single", "multi"), if (multi) "multi" else "single", { multi = it == "multi"; access.multiSelect = multi }) { id, tint ->
                         if (id == "single") Box(Modifier.size(20.dp).border(BorderStroke(2.dp, tint))) else MonoIcon("lasso", Modifier.size(24.dp), 1.8.dp, tint)
                     }
-                    ActionRow(listOf("Select all" to access::selectAll, "Deselect" to access::clearSelection, "Duplicate" to access::duplicate, "Delete" to access::deleteSelected))
                 }
                 "vector_vertex_edit" -> {
                     var mode by remember { mutableStateOf(access.handleMode) }
@@ -157,7 +156,7 @@ private fun SliderRow(label: String, value: String, current: Float, range: Close
  * big round white thumb. Sizes are authored on a 720 px wide reference screen and scaled to the device.
  */
 @Composable
-private fun IbisSlider(current: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
+internal fun IbisSlider(current: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
     val k = LocalConfiguration.current.screenWidthDp / 720f
     val thumbR = 22f * k   // dp
     val half = 7f * k      // dp, half of track thickness
