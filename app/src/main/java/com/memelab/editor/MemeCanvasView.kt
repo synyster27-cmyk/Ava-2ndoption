@@ -352,6 +352,8 @@ class MemeCanvasView(context: Context) : View(context) {
     private var stage27DraggingGuide = false
     private var vectorShape = "Rectangle"
     private val vectorPenPoints = mutableListOf<PointF>()
+    /** Called with the new object's id after the Vector Pen finishes a stroke. */
+    var onVectorStrokeCommitted: ((String) -> Unit)? = null
     /** Shared toolbar configuration; null keeps legacy Vector Tools behavior unchanged. */
     var shapeToolState: ShapeToolState? = null
         set(value) { field = value; invalidate() }
@@ -1937,13 +1939,7 @@ class MemeCanvasView(context: Context) : View(context) {
             for (i in 1 until lassoPoints.size) lp.lineTo(lassoPoints[i].x, lassoPoints[i].y)
             canvas.drawPath(lp, boundaryPaint)
         }
-        if (selectionOverlayVisible && hasSelection) {
-            // ALPHA_8 already stores the selection coverage. A color filter can tint it
-            // at draw time, so no full-canvas intermediate bitmap is necessary.
-            selectionMask?.takeUnless { it.isRecycled }?.let { mask ->
-                canvas.drawBitmap(mask, 0f, 0f, selectionOverlayPaint)
-            }
-        }
+        // v4_34: no blue fill any more; the selection is shown by marching ants only (drawSelectionBoundary).
         if (selectionOverlayVisible && hasSelection && !selectionTransformMode) drawSelectionBoundary(canvas)
         if (selectionTransformMode) drawFloatingSelection(canvas)
         if (transformMode && showTransformFrame) drawTransformFrame(canvas)
@@ -2114,26 +2110,43 @@ class MemeCanvasView(context: Context) : View(context) {
     private val selectionMarchingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 1.5f; pathEffect = DashPathEffect(floatArrayOf(5f, 4f), 0f)
     }
-    private fun drawSelectionBoundary(canvas: Canvas) {
-        val mask = selectionMask ?: return
-        if (mask.width * mask.height > 4_000_000) return
-        val pixels = IntArray(mask.width * mask.height)
-        val expanded = Bitmap.createBitmap(mask.width, mask.height, Bitmap.Config.ARGB_8888)
-        Canvas(expanded).drawBitmap(mask, 0f, 0f, Paint())
-        expanded.getPixels(pixels, 0, mask.width, 0, 0, mask.width, mask.height); expanded.recycle()
-        val path = Path()
+    // v4_34: ibis-style marching ants (black/white dashes that crawl), no blue fill. The outline path is cached per mask version.
+    private var antsPath: Path? = null
+    private var antsGeneration = -1
+    private var antsMask: Bitmap? = null
+    private fun rebuildAntsPath(mask: Bitmap): Path {
         val w = mask.width; val h = mask.height
+        val bytes = ByteArray(mask.rowBytes * h)
+        mask.copyPixelsToBuffer(ByteBuffer.wrap(bytes))
+        val rb = mask.rowBytes
+        fun on(x: Int, y: Int): Boolean = x in 0 until w && y in 0 until h && (bytes[y * rb + x].toInt() and 255) >= 128
+        val path = Path()
         for (y in 0 until h) for (x in 0 until w) {
-            if (((pixels[y*w+x] ushr 24) and 255) < 128) continue
-            if (x == 0 || ((pixels[y*w+x-1] ushr 24) and 255) < 128) { path.moveTo(x.toFloat(), y.toFloat()); path.lineTo(x.toFloat(), y+1f) }
-            if (x == w-1 || ((pixels[y*w+x+1] ushr 24) and 255) < 128) { path.moveTo(x+1f, y.toFloat()); path.lineTo(x+1f, y+1f) }
-            if (y == 0 || ((pixels[(y-1)*w+x] ushr 24) and 255) < 128) { path.moveTo(x.toFloat(), y.toFloat()); path.lineTo(x+1f, y.toFloat()) }
-            if (y == h-1 || ((pixels[(y+1)*w+x] ushr 24) and 255) < 128) { path.moveTo(x.toFloat(), y+1f); path.lineTo(x+1f, y+1f) }
+            if (!on(x, y)) continue
+            if (!on(x - 1, y)) { path.moveTo(x.toFloat(), y.toFloat()); path.lineTo(x.toFloat(), y + 1f) }
+            if (!on(x + 1, y)) { path.moveTo(x + 1f, y.toFloat()); path.lineTo(x + 1f, y + 1f) }
+            if (!on(x, y - 1)) { path.moveTo(x.toFloat(), y.toFloat()); path.lineTo(x + 1f, y.toFloat()) }
+            if (!on(x, y + 1)) { path.moveTo(x.toFloat(), y + 1f); path.lineTo(x + 1f, y + 1f) }
         }
+        return path
+    }
+    private fun drawSelectionBoundary(canvas: Canvas) {
+        val mask = selectionMask?.takeUnless { it.isRecycled } ?: return
+        if (mask.width.toLong() * mask.height > 30_000_000L) return
+        if (antsPath == null || antsMask !== mask || antsGeneration != mask.generationId) {
+            antsPath = rebuildAntsPath(mask); antsMask = mask; antsGeneration = mask.generationId
+        }
+        val path = antsPath ?: return
+        val sc = canvasScale().coerceAtLeast(0.01f)
+        val dash = 6f / sc
+        selectionMarchingPaint.strokeWidth = 1.5f / sc
+        val phase = ((android.os.SystemClock.uptimeMillis() / 70L) % 12L).toFloat() / sc
+        selectionMarchingPaint.pathEffect = null
         selectionMarchingPaint.color = Color.WHITE; canvas.drawPath(path, selectionMarchingPaint)
-        selectionMarchingPaint.color = Color.rgb(35, 105, 210); selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(5f, 4f), 4f)
-        canvas.drawPath(path, selectionMarchingPaint)
-        selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(5f, 4f), 0f)
+        selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(dash, dash), phase)
+        selectionMarchingPaint.color = Color.BLACK; canvas.drawPath(path, selectionMarchingPaint)
+        selectionMarchingPaint.pathEffect = null
+        if (!isPressed && !brushStrokeInProgress) postInvalidateDelayed(90)
     }
 
     /** Copies selected pixels and their coverage mask without changing the artwork. */
@@ -2641,6 +2654,26 @@ class MemeCanvasView(context: Context) : View(context) {
         invalidateAllCanvasTiles()
         return true
     }
+    /** v4_33: lets the Transform workspace (Translate Scale / Perspective / Mesh) work on only the selected pixels. */
+    fun beginSelectionLift(): Boolean = hasSelection && liftSelectionForTransform()
+    fun isSelectionLifted(): Boolean = liftedLayer != null
+    fun endSelectionLift(apply: Boolean) {
+        val lifted = liftedLayer; val src = liftSource
+        if (lifted == null || src == null) return
+        if (apply) {
+            bakeLayerTransform(lifted)
+            if (!src.bitmap.isRecycled && !lifted.bitmap.isRecycled) Canvas(src.bitmap).drawBitmap(lifted.bitmap, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            dropLiftedLayer(); clearSelectionLayer()
+        } else {
+            val backup = liftSourceBackup
+            if (backup != null && !backup.isRecycled && !src.bitmap.isRecycled) {
+                val c = Canvas(src.bitmap); c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR); c.drawBitmap(backup, 0f, 0f, null)
+            }
+            dropLiftedLayer()
+            layerUndoStack.removeLastOrNull()?.let(::disposeLayerSnapshot)
+        }
+        invalidate(); publishHistoryState()
+    }
     private fun dropLiftedLayer() {
         val lifted = liftedLayer; val src = liftSource
         if (lifted != null) {
@@ -2871,7 +2904,136 @@ class MemeCanvasView(context: Context) : View(context) {
     var keepTransformAspect: Boolean = false
         set(value) { field=value; invalidate() }
 
+    // ---- v4_32: ibis-style vector selection frame (8 resize handles, rotate handle, pencil + menu buttons) and marquee selection ----
+    var onVectorMenuRequested: ((Float, Float) -> Unit)? = null
+    var onVectorVertexEditToggled: ((Boolean) -> Unit)? = null
+    private var vectorFrameHandle = -1          // -1 none, -2 a button was pressed, 0..7 resize, 8 rotate
+    private val vectorFrameSnapshot = HashMap<String, List<VectorCommand>>()
+    private val vectorFrameStart = RectF()
+    private var vectorFrameStartAngle = 0f
+    private var vectorMarqueeActive = false
+    private val vectorMarqueePts = ArrayList<PointF>()
+
+    private fun vectorSelectionBounds(): RectF? {
+        var u: RectF? = null
+        vectorDocument.layers.forEach { l -> l.objects.filter { it.id in selectedVectorIds }.forEach { o ->
+            val b = o.bounds(); if (u == null) u = RectF(b) else u!!.union(b) } }
+        return u
+    }
+    /** Frame point in document space: 0..7 handles (TL,T,TR,R,BR,B,BL,L), 8 rotate, 9 pencil, 10 menu. */
+    private fun vectorFramePoint(i: Int, b: RectF): PointF {
+        val k = 1f / canvasScale(); val d = resources.displayMetrics.density * k
+        val cx = b.centerX(); val cy = b.centerY()
+        return when (i) {
+            0 -> PointF(b.left, b.top); 1 -> PointF(cx, b.top); 2 -> PointF(b.right, b.top); 3 -> PointF(b.right, cy)
+            4 -> PointF(b.right, b.bottom); 5 -> PointF(cx, b.bottom); 6 -> PointF(b.left, b.bottom); 7 -> PointF(b.left, cy)
+            8 -> PointF(cx, b.top - 38f * d)
+            9 -> PointF(cx, b.bottom + 36f * d)
+            else -> PointF(maxOf(b.right, cx + 56f * d), b.bottom + 36f * d)
+        }
+    }
+    private fun hitVectorFrame(x: Float, y: Float): Int {
+        val b = vectorSelectionBounds() ?: return -1
+        val tol = 24f * resources.displayMetrics.density / canvasScale()
+        for (i in intArrayOf(9, 10)) { val p = vectorFramePoint(i, b); if (kotlin.math.hypot(x - p.x, y - p.y) <= tol) return i }
+        if (vectorVertexEdit) return -1
+        val r = vectorFramePoint(8, b); if (kotlin.math.hypot(x - r.x, y - r.y) <= tol) return 8
+        for (i in 0..7) { val p = vectorFramePoint(i, b); if (kotlin.math.hypot(x - p.x, y - p.y) <= tol) return i }
+        return -1
+    }
+    private fun beginVectorFrameDrag(handle: Int, x: Float, y: Float) {
+        val b = vectorSelectionBounds() ?: return
+        vectorFrameHandle = handle; vectorFrameStart.set(b); vectorFrameSnapshot.clear()
+        vectorDocument.layers.filter { !it.locked }.forEach { l -> l.objects.filter { it.id in selectedVectorIds }.forEach { vectorFrameSnapshot[it.id] = it.commands.toList() } }
+        vectorFrameStartAngle = Math.atan2((y - b.centerY()).toDouble(), (x - b.centerX()).toDouble()).toFloat()
+        vectorDragCheckpointed = false
+    }
+    private fun mapVectorCommand(c: VectorCommand, f: (Float, Float) -> Pair<Float, Float>): VectorCommand = when (c) {
+        is VectorCommand.Move -> { val p = f(c.x, c.y); c.copy(x = p.first, y = p.second) }
+        is VectorCommand.Line -> { val p = f(c.x, c.y); c.copy(x = p.first, y = p.second) }
+        is VectorCommand.Quad -> { val q = f(c.cx, c.cy); val p = f(c.x, c.y); c.copy(cx = q.first, cy = q.second, x = p.first, y = p.second) }
+        is VectorCommand.Cubic -> { val a = f(c.c1x, c.c1y); val q = f(c.c2x, c.c2y); val p = f(c.x, c.y); c.copy(c1x = a.first, c1y = a.second, c2x = q.first, c2y = q.second, x = p.first, y = p.second) }
+        VectorCommand.Close -> c
+    }
+    private fun applyVectorFrameDrag(x: Float, y: Float) {
+        val h = vectorFrameHandle; if (h < 0 || vectorFrameSnapshot.isEmpty()) return
+        val st = vectorFrameStart
+        if (!vectorDragCheckpointed) { checkpointFor("Transform Vector Objects"); vectorDragCheckpointed = true }
+        val f: (Float, Float) -> Pair<Float, Float>
+        if (h == 8) {
+            val ang = Math.atan2((y - st.centerY()).toDouble(), (x - st.centerX()).toDouble()).toFloat() - vectorFrameStartAngle
+            val cs = kotlin.math.cos(ang); val sn = kotlin.math.sin(ang); val cx = st.centerX(); val cy = st.centerY()
+            f = { px, py -> Pair(cx + (px - cx) * cs - (py - cy) * sn, cy + (px - cx) * sn + (py - cy) * cs) }
+        } else {
+            val mx = intArrayOf(-1, 0, 1, 1, 1, 0, -1, -1)[h]; val my = intArrayOf(-1, -1, -1, 0, 1, 1, 1, 0)[h]
+            val nl = if (mx == -1) x else st.left; val nr = if (mx == 1) x else st.right
+            val nt = if (my == -1) y else st.top; val nb = if (my == 1) y else st.bottom
+            val w = st.width(); val hh = st.height()
+            val sx = if (mx != 0 && w > 1f && nr - nl > 4f) (nr - nl) / w else 1f
+            val sy = if (my != 0 && hh > 1f && nb - nt > 4f) (nb - nt) / hh else 1f
+            val ax = if (mx == -1) st.right else st.left; val ay = if (my == -1) st.bottom else st.top
+            f = { px, py -> Pair(ax + (px - ax) * sx, ay + (py - ay) * sy) }
+        }
+        vectorDocument.layers.forEach { l -> l.objects.filter { it.id in vectorFrameSnapshot }.forEach { o ->
+            val snap = vectorFrameSnapshot[o.id] ?: return@forEach
+            snap.forEachIndexed { i, c -> if (i < o.commands.size) o.commands[i] = mapVectorCommand(c, f) }
+        } }
+        invalidate()
+    }
+    private fun finishVectorMarquee() {
+        vectorMarqueeActive = false
+        val pts = vectorMarqueePts; if (pts.size < 2) { invalidate(); return }
+        val first = pts.first(); val last = pts.last()
+        if (kotlin.math.hypot(last.x - first.x, last.y - first.y) < 3f / canvasScale() && pts.size < 6) { pts.clear(); invalidate(); return }
+        val candidates = vectorDocument.layers.filter { it.visible }.flatMap { it.objects }.filter { it.visible }
+        if (!vectorMultiSelect) {
+            val r = RectF(minOf(first.x, last.x), minOf(first.y, last.y), maxOf(first.x, last.x), maxOf(first.y, last.y))
+            candidates.filter { RectF.intersects(r, it.bounds()) }.forEach { selectedVectorIds.add(it.id) }
+        } else {
+            val path = Path(); path.moveTo(pts[0].x, pts[0].y); for (i in 1 until pts.size) path.lineTo(pts[i].x, pts[i].y); path.close()
+            val region = Region(); region.setPath(path, Region(-100000, -100000, 100000, 100000))
+            candidates.filter { val b = it.bounds(); region.contains(b.centerX().toInt(), b.centerY().toInt()) }.forEach { selectedVectorIds.add(it.id) }
+        }
+        pts.clear(); invalidate()
+    }
+    private fun drawVectorFrameAndMarquee(canvas: Canvas) {
+        val k = 1f / canvasScale(); val d = resources.displayMetrics.density * k
+        val blue = Color.rgb(25, 130, 235)
+        if (vectorMarqueeActive && vectorMarqueePts.size > 1) {
+            val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = blue; style = Paint.Style.STROKE; strokeWidth = 1.6f * d; pathEffect = DashPathEffect(floatArrayOf(8f * d, 5f * d), 0f) }
+            val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(40, 25, 130, 235); style = Paint.Style.FILL }
+            val pts = vectorMarqueePts
+            if (!vectorMultiSelect) {
+                val r = RectF(minOf(pts.first().x, pts.last().x), minOf(pts.first().y, pts.last().y), maxOf(pts.first().x, pts.last().x), maxOf(pts.first().y, pts.last().y))
+                canvas.drawRect(r, fill); canvas.drawRect(r, line)
+            } else {
+                val path = Path(); path.moveTo(pts[0].x, pts[0].y); for (i in 1 until pts.size) path.lineTo(pts[i].x, pts[i].y); path.close()
+                canvas.drawPath(path, fill); canvas.drawPath(path, line)
+            }
+        }
+        val b = vectorSelectionBounds() ?: return
+        val frame = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = blue; style = Paint.Style.STROKE; strokeWidth = 2f * d }
+        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.FILL }
+        val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(0, 100, 220); style = Paint.Style.FILL }
+        val dark = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; style = Paint.Style.FILL }
+        val white = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2.4f * d; strokeCap = Paint.Cap.ROUND }
+        if (!vectorVertexEdit) {
+            canvas.drawRect(b, frame)
+            val r = vectorFramePoint(8, b); val t = vectorFramePoint(1, b)
+            canvas.drawLine(t.x, t.y, r.x, r.y, frame)
+            canvas.drawCircle(r.x, r.y, 11f * d, dark); canvas.drawCircle(r.x, r.y, 11f * d, white.apply { style = Paint.Style.STROKE })
+            for (i in 0..7) { val p = vectorFramePoint(i, b); canvas.drawCircle(p.x, p.y, 8.5f * d, ring); canvas.drawCircle(p.x, p.y, 6.5f * d, dot) }
+        }
+        val pe = vectorFramePoint(9, b); canvas.drawCircle(pe.x, pe.y, 19f * d, dark)
+        canvas.drawLine(pe.x - 7f * d, pe.y + 7f * d, pe.x + 6f * d, pe.y - 6f * d, white.apply { style = Paint.Style.STROKE })
+        if (vectorVertexEdit) canvas.drawCircle(pe.x, pe.y, 19f * d, frame)
+        val m = vectorFramePoint(10, b); canvas.drawCircle(m.x, m.y, 19f * d, dark)
+        val wf = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.FILL }
+        for (j in -1..1) canvas.drawCircle(m.x, m.y + j * 7f * d, 2.4f * d, wf)
+    }
+
     private fun drawVectorSelection(canvas: Canvas) {
+        drawVectorFrameAndMarquee(canvas)
         val boundsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(40,150,255); style = Paint.Style.STROKE; strokeWidth = 1.5f; pathEffect = DashPathEffect(floatArrayOf(6f,4f),0f) }
         val nodePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.FILL }
         val nodeEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(25,120,240); style = Paint.Style.STROKE; strokeWidth = 1.5f }
@@ -3246,7 +3408,9 @@ class MemeCanvasView(context: Context) : View(context) {
                                 commands.add(VectorCommand.Cubic(c1x,c1y,c2x,c2y,p2.x,p2.y))
                             }
                         }
-                        addVectorPath(commands, VectorStyle(strokeColor=brushColor, fillColor=null, strokeWidth=brushSize, cap=Paint.Cap.ROUND, join=Paint.Join.ROUND), "Vector Pen")
+                        val created = addVectorPath(commands, VectorStyle(strokeColor=brushColor, fillColor=null, strokeWidth=brushSize, cap=Paint.Cap.ROUND, join=Paint.Join.ROUND), "Vector Pen")
+                        // v4_31: like ibis, a freshly drawn shape is selected right away so it can be edited.
+                        if (created != null && points.size > 1) onVectorStrokeCommitted?.invoke(created.id)
                     }
                     vectorPenPoints.clear()
                     performClick(); invalidate(); return true
@@ -3268,16 +3432,34 @@ class MemeCanvasView(context: Context) : View(context) {
                 MotionEvent.ACTION_DOWN -> {
                     vectorDragStartX=docX; vectorDragStartY=docY; vectorDragLastX=docX; vectorDragLastY=docY
                     vectorDragCheckpointed = false
+                    vectorFrameHandle = -1; vectorMarqueeActive = false
+                    if (selectedVectorIds.isNotEmpty()) {
+                        val fh = hitVectorFrame(docX, docY)
+                        if (fh == 9) {
+                            vectorVertexEdit = !vectorVertexEdit; selectedVectorNodeIndex = null; vectorFrameHandle = -2
+                            onVectorVertexEditToggled?.invoke(vectorVertexEdit); invalidate(); return true
+                        }
+                        if (fh == 10) {
+                            val b = vectorSelectionBounds()
+                            if (b != null) { val p = vectorFramePoint(10, b); val sp = documentToScreen(p.x, p.y); onVectorMenuRequested?.invoke(sp.x, sp.y) }
+                            vectorFrameHandle = -2; return true
+                        }
+                        if (fh in 0..8) { beginVectorFrameDrag(fh, docX, docY); invalidate(); return true }
+                    }
                     val obj = if (vectorVertexEdit) vectorDocument.layers.flatMap { it.objects }.firstOrNull { it.id in selectedVectorIds } else null
                     if (obj != null) { val handle=nearestVectorHandle(obj,docX,docY); if(handle!=null) vectorActiveHandle=Triple(obj.id,handle.first,handle.second) else { val vertex=nearestVectorVertex(obj,docX,docY); vectorActiveVertex=vertex?.let { obj.id to it }; if (vertex != null) selectedVectorNodeIndex = vertex } }
                     if (vectorActiveVertex == null) {
                         val hit=findVectorObject(docX,docY)
-                        if (hit != null) { if (!vectorMultiSelect) selectedVectorIds.clear(); if (vectorMultiSelect && hit.id in selectedVectorIds) selectedVectorIds.remove(hit.id) else selectedVectorIds.add(hit.id) }
-                        else if (!vectorMultiSelect) selectedVectorIds.clear()
+                        // v4_32: a tap selects that shape (dragging a selected shape moves every selected shape); an empty drag starts a rectangle/lasso marquee.
+                        if (hit != null) { if (hit.id !in selectedVectorIds) { selectedVectorIds.clear(); selectedVectorIds.add(hit.id) } }
+                        else { selectedVectorIds.clear(); vectorMarqueeActive = true; vectorMarqueePts.clear(); vectorMarqueePts.add(PointF(docX, docY)) }
                     }
                     invalidate(); return true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (vectorFrameHandle == -2) return true
+                    if (vectorFrameHandle >= 0) { applyVectorFrameDrag(docX, docY); return true }
+                    if (vectorMarqueeActive) { vectorMarqueePts.add(PointF(docX, docY)); invalidate(); return true }
                     val dx=docX-vectorDragLastX; val dy=docY-vectorDragLastY
                     val vertex=vectorActiveVertex
                     val handle=vectorActiveHandle
@@ -3291,7 +3473,11 @@ class MemeCanvasView(context: Context) : View(context) {
                     else if (selectedVectorIds.isNotEmpty()) moveVectorObjects(dx,dy)
                     vectorDragLastX=docX; vectorDragLastY=docY; return true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { vectorDragCheckpointed = false; vectorActiveVertex=null; vectorActiveHandle=null; performClick(); invalidate(); return true }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (vectorMarqueeActive) finishVectorMarquee()
+                    vectorFrameHandle = -1; vectorFrameSnapshot.clear()
+                    vectorDragCheckpointed = false; vectorActiveVertex=null; vectorActiveHandle=null; performClick(); invalidate(); return true
+                }
             }
             return true
         }

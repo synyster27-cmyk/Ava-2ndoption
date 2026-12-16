@@ -243,6 +243,37 @@ class MainActivity : ComponentActivity() {
         else @Suppress("DEPRECATION") overridePendingTransition(R.anim.gallery_enter, R.anim.editor_exit)
     }
 
+    /** v4_36: "Color blast" Lottie loading screen shown between the gallery and the editor (res/raw/color_blast.json). Loops while the project loads. */
+    private fun showColorBlastLoading(): android.view.ViewGroup {
+        val holder = android.widget.FrameLayout(this).apply {
+            setBackgroundColor(0xFF12141A.toInt())
+            isClickable = true // swallow touches while loading
+            elevation = 100f
+        }
+        val lottie = com.airbnb.lottie.LottieAnimationView(this).apply {
+            setAnimation(R.raw.color_blast)
+            repeatCount = com.airbnb.lottie.LottieDrawable.INFINITE
+            speed = 1.4f
+            scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+        }
+        holder.addView(lottie, android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
+        lottie.setFailureListener { }
+        addContentView(holder, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
+        lottie.playAnimation()
+        return holder
+    }
+
+    /** Fades the loading screen out once the project is loaded (after a short minimum so the blast is seen). */
+    private fun hideColorBlastLoading(holder: android.view.ViewGroup, shownAt: Long) {
+        val wait = (1500L - (android.os.SystemClock.uptimeMillis() - shownAt)).coerceAtLeast(0L)
+        holder.postDelayed({
+            holder.animate().alpha(0f).setDuration(260L).withEndAction {
+                (holder.getChildAt(0) as? com.airbnb.lottie.LottieAnimationView)?.cancelAnimation()
+                (holder.parent as? android.view.ViewGroup)?.removeView(holder)
+            }.start()
+        }, wait)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val savedUiTheme = getSharedPreferences("ava_ui_v1", MODE_PRIVATE).getInt("app_ui_theme", AppUiTheme.CLASSIC_IBIS)
@@ -356,6 +387,20 @@ class MainActivity : ComponentActivity() {
         syncStabilizerButton()
         syncShapeToolButton()
         canvas.onSelectionStateChanged = { runOnUiThread { syncSelectionState() } }
+        canvas.onVectorMenuRequested = { x, y -> runOnUiThread { composeEditorState.update { it.copy(vectorMenuAt = x to y) } } }
+        canvas.onVectorVertexEditToggled = { on -> runOnUiThread {
+            composeEditorState.update { it.copy(activeTool = if (on) "vector_vertex_edit" else "vector_select", openPopover = if (on) EditorPopover.TOOL_PROPERTIES else null) }
+        } }
+        canvas.onVectorStrokeCommitted = { id ->
+            runOnUiThread {
+                // Select the new shape and move to the Select tool so it can be edited straight away.
+                canvas.selectedVectorIds.clear(); canvas.selectedVectorIds.add(id)
+                canvas.vectorVertexEdit = false
+                canvas.activeTool = CanvasTool.VECTOR_SELECT
+                if (::composeEditorState.isInitialized) composeEditorState.update { it.copy(activeTool = "vector_select", openPopover = null) }
+                canvas.invalidate()
+            }
+        }
         canvas.onLayersInitialized = { runOnUiThread { refreshComposeLayers() } }
         canvas.onHistoryChanged = { canUndo, canRedo ->
             runOnUiThread {
@@ -861,6 +906,18 @@ class MainActivity : ComponentActivity() {
                     5 -> canvas.moveSelectedVectorToBack()
                     6 -> canvas.deleteSelectedVectorObjects()
                     7 -> canvas.clearVectorSelection()
+                    9 -> composeEditorState.update { it.copy(vectorMenuAt = null) }
+                    10 -> { canvas.vectorVertexEdit = !canvas.vectorVertexEdit; canvas.invalidate()
+                        composeEditorState.update { it.copy(activeTool = if (canvas.vectorVertexEdit) "vector_vertex_edit" else "vector_select", openPopover = if (canvas.vectorVertexEdit) EditorPopover.TOOL_PROPERTIES else null) } }
+                    11 -> { val n = canvas.simplifySelectedVector(); info(if (n > 0) "Simplified: removed $n points" else "Nothing to simplify") }
+                    12 -> canvas.flipSelectedVector(true)
+                    13 -> canvas.flipSelectedVector(false)
+                    8 -> { // back to the Vector Pen to draw another shape
+                        canvas.clearVectorSelection(); canvas.eraserEnabled = false; canvas.vectorVertexEdit = false
+                        canvas.activeTool = CanvasTool.VECTOR_PEN
+                        composeEditorState.update { it.copy(activeTool = "vector_pen", openPopover = null) }
+                        canvasEditorBridge.publishTool()
+                    }
                 }
             },
             eyedropperMode = { if (canvas.eyedropperSampleMode == "Current Layer") 0 else 1 },
@@ -883,7 +940,7 @@ class MainActivity : ComponentActivity() {
                     0 -> canvas.setSelectionMode(SelectionMode.SET)
                     1 -> canvas.setSelectionMode(SelectionMode.ADD)
                     2 -> canvas.setSelectionMode(SelectionMode.SUBTRACT)
-                    3 -> TOOLS_LIST.firstOrNull { it.id == "transform" }?.let { handleToolSelection(it) }
+                    3 -> showIbisTransformPanel()
                     4 -> canvas.invertSelectionLayer()
                     5 -> canvas.clearSelectionLayer()
                     6 -> if (!canvas.confirmSelectionTransform()) info("No selection move is active")
@@ -967,17 +1024,25 @@ class MainActivity : ComponentActivity() {
         setContentView(composeRoot)
         onBackPressedDispatcher.addCallback(this, transformBackCallback)
         installCanvasModeViewKeeper()
-        galleryProjectId?.let {
-            val requestedMode = intent?.getStringExtra(GalleryStore.EXTRA_MODE)
-            // Backward compatibility: older gallery intents did not include a mode.
-            val mode = requestedMode ?: if (galleryStore?.projectFile(it)?.exists() == true) GalleryStore.MODE_EDIT else GalleryStore.MODE_NEW
-            openGalleryProject(it, mode)
+        val loadProject = {
+            galleryProjectId?.let {
+                val requestedMode = intent?.getStringExtra(GalleryStore.EXTRA_MODE)
+                // Backward compatibility: older gallery intents did not include a mode.
+                val mode = requestedMode ?: if (galleryStore?.projectFile(it)?.exists() == true) GalleryStore.MODE_EDIT else GalleryStore.MODE_NEW
+                openGalleryProject(it, mode)
+            }
+            // "Import Picture" from the gallery's New sheet: the new artwork is sized to the picture, then the picture is placed on it.
+            intent?.getStringExtra(GalleryStore.EXTRA_IMPORT_URI)?.let { uriText ->
+                intent.removeExtra(GalleryStore.EXTRA_IMPORT_URI)
+                if (savedInstanceState == null) window.decorView.post { importPictureIntoNewProject(android.net.Uri.parse(uriText)) }
+            }
         }
-        // "Import Picture" from the gallery's New sheet: the new artwork is sized to the picture, then the picture is placed on it.
-        intent?.getStringExtra(GalleryStore.EXTRA_IMPORT_URI)?.let { uriText ->
-            intent.removeExtra(GalleryStore.EXTRA_IMPORT_URI)
-            if (savedInstanceState == null) window.decorView.post { importPictureIntoNewProject(android.net.Uri.parse(uriText)) }
-        }
+        if (savedInstanceState == null && galleryProjectId != null) {
+            // v4_36: show the loading animation first, let it draw a couple of frames, then load the project (which blocks the UI thread).
+            val loading = showColorBlastLoading()
+            val shownAt = android.os.SystemClock.uptimeMillis()
+            window.decorView.post { window.decorView.postDelayed({ loadProject(); hideColorBlastLoading(loading, shownAt) }, 120L) }
+        } else loadProject()
     }
 
     private fun importPictureIntoNewProject(uri: android.net.Uri) {
@@ -6207,8 +6272,12 @@ class MainActivity : ComponentActivity() {
      */
     private fun showIbisTransformPanel() {
         ibisTransformPanel?.dismissSilently()
+        if (canvas.isSelectionLifted()) canvas.endSelectionLift(false)
         if (canvas.layers.getOrNull(canvas.activeLayerIndex)?.locked == true) { info("This layer is locked"); return }
+        // v4_33: with a selection, only the selected pixels go into the Transform workspace (like ibis).
+        canvas.beginSelectionLift()
         val panel = IbisTransformPanel(this, canvas, onClosed = {
+            if (canvas.isSelectionLifted()) canvas.endSelectionLift(ibisTransformPanel?.lastClosedApplied == true)
             ibisTransformPanel = null
             transformBackCallback.isEnabled = false
             composeEditorState.update { it.copy(isTransformMode = false, transformCanUndo = false, transformCanRedo = false, transformAngleHud = null) }

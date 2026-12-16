@@ -56,7 +56,6 @@ private val VSegOff = Color(0xFF3F3F3F)
 private val VectorTabs = listOf(
     Triple("vector_pen", "Vector Pen", "Pen"),
     Triple("vector_select", "Select", "Select"),
-    Triple("vector_vertex_edit", "Vertex Edit", "Vertex Edit"),
     Triple("vector_eraser", "Vector Eraser", "Vector Eraser")
 )
 
@@ -73,8 +72,9 @@ internal fun VectorToolPanel(tool: String, access: VectorToolAccess, onPickTool:
                 }
                 "vector_select" -> {
                     var multi by remember { mutableStateOf(access.multiSelect) }
+                    // ibis: Mode = rectangle marquee | lasso marquee (drag on empty canvas to select several shapes; tap selects one).
                     ModeRow("Mode", listOf("single", "multi"), if (multi) "multi" else "single", { multi = it == "multi"; access.multiSelect = multi }) { id, tint ->
-                        if (id == "single") MonoIcon("selection", Modifier.size(22.dp), 1.8.dp, tint) else MonoIcon("layers", Modifier.size(22.dp), 1.8.dp, tint)
+                        if (id == "single") Box(Modifier.size(20.dp).border(BorderStroke(2.dp, tint))) else MonoIcon("lasso", Modifier.size(24.dp), 1.8.dp, tint)
                     }
                     ActionRow(listOf("Select all" to access::selectAll, "Deselect" to access::clearSelection, "Duplicate" to access::duplicate, "Delete" to access::deleteSelected))
                 }
@@ -94,7 +94,7 @@ internal fun VectorToolPanel(tool: String, access: VectorToolAccess, onPickTool:
         // Black tool strip: active tool in blue, others white.
         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp).padding(bottom = 6.dp).clip(RoundedCornerShape(16.dp)).background(VTabStrip).padding(vertical = 8.dp)) {
             VectorTabs.forEach { (id, desc, label) ->
-                val active = id == tool
+                val active = id == tool || (id == "vector_select" && tool == "vector_vertex_edit")
                 val tint = if (active) VTabActive else Color.White
                 Column(
                     Modifier.weight(1f).semantics { contentDescription = desc }.clickable { if (!active) onPickTool(id) }.padding(vertical = 2.dp),

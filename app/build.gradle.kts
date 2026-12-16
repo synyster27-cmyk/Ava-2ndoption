@@ -97,6 +97,7 @@ kotlin {
 
 dependencies {
     implementation("androidx.activity:activity-ktx:1.13.0")
+    implementation("com.airbnb.android:lottie:6.6.2")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.10.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")

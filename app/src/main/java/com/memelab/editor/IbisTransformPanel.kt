@@ -196,7 +196,10 @@ class IbisTransformPanel(
         tab = null
     }
 
+    /** True when the panel was closed with ✓ (used to merge a lifted selection back). */
+    var lastClosedApplied = false
     private fun close(apply: Boolean, notify: Boolean = true) {
+        lastClosedApplied = apply
         handler.removeCallbacks(hideHud); onAngleHud(null); onHistoryState(false, false)
         if (apply) commitCurrent() else {
             cancelCurrent()

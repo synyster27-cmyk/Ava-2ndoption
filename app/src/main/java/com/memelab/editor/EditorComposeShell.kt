@@ -76,6 +76,8 @@ data class LayerItem(
 enum class EditorPopover { VIEW, SELECTION, STABILIZER, SHAPE, RULER, MATERIAL, TOOL_SELECT, TOOL_PROPERTIES, COLOR, LAYERS, BACK_MENU }
 
 data class EditorUiState(
+    /** Screen position (view pixels) of the vector shape menu button; non-null shows the ibis-style shape menu. */
+    val vectorMenuAt: Pair<Float, Float>? = null,
     val activeTool: String = "brush",
     val activeColor: Color = Color.Black,
     val previousColor: Color = Color.Black,
@@ -340,6 +342,16 @@ private fun AvaEditorShellContent(viewModel: EditorViewModel, callbacks: EditorS
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().windowInsetsPadding(WindowInsets.systemBars).padding(horizontal = 10.dp).padding(bottom = bottomDockOffset + 190.dp),
                 contentAlignment = Alignment.BottomCenter
             ) { VectorShapeAttributes(s, callbacks, Modifier.widthIn(max = 560.dp).pointerInput(Unit) {}) }
+        }
+        s.vectorMenuAt?.let { at ->
+            val hPx = with(androidx.compose.ui.platform.LocalDensity.current) { headerOffset.toPx() }
+            Box(Modifier.offset { androidx.compose.ui.unit.IntOffset(at.first.toInt(), (at.second + hPx).toInt()) }) {
+                DropdownMenu(true, { callbacks.vectorAttrAction(9, 0) }) {
+                    @Composable fun item(label: String, kind: Int) = DropdownMenuItem(text = { Text(label, fontSize = 17.sp) }, onClick = { callbacks.vectorAttrAction(kind, 0); callbacks.vectorAttrAction(9, 0) })
+                    item("Edit Vertices", 10); item("Simplify", 11); item("Bring to Front", 4); item("Send to Back", 5)
+                    item("Flip Horizontal", 12); item("Flip Vertical", 13); item("Deselect Shapes", 7); item("Delete Shapes", 6)
+                }
+            }
         }
         if (headerEffect != 0) HeaderEffectOverlay(headerEffect, headerEffectKey) { headerEffect = 0 }
         if (s.isTransformMode) {
@@ -1424,14 +1436,6 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             // Vector layers are drawn above every raster layer, so they are listed first.
                             val vectorItems = remember(vTick, s.thumbnailRevision, s.layers.size, s.openPopover, s.activeTool) { cb.vectorLayers() }
                             val vectorRowColor = Color(0xFFDDE6F5)
-                            Row(
-                                Modifier.fillMaxWidth().height(40.dp).background(layerCanvasBar).clickable { cb.vectorLayerAction(-1, 6); vTick++ }.padding(horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Vector layers", color = layerInk, fontSize = 14.sp, maxLines = 1)
-                                Spacer(Modifier.weight(1f))
-                                Text("＋ Add", color = theme.colors.accent, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                            }
                             vectorItems.asReversed().forEach { v ->
                                 val vSelected = v.active && s.activeTool.startsWith("vector") && !s.selectionLayerActive
                                 Row(
@@ -1457,12 +1461,12 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                         Text(v.name, color = layerInk, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                         Text("Vector · ${v.objectCount} shape" + (if (v.objectCount == 1) "" else "s") + (if (v.locked) " · locked" else ""), color = layerInk, fontSize = 12.sp, maxLines = 1)
                                     }
-                                    Box(Modifier.size(34.dp).clickable { cb.vectorLayerAction(v.index, 4); vTick++ }, contentAlignment = Alignment.Center) { Text("↑", color = layerInk, fontSize = 18.sp) }
-                                    Box(Modifier.size(34.dp).clickable { cb.vectorLayerAction(v.index, 5); vTick++ }, contentAlignment = Alignment.Center) { Text("↓", color = layerInk, fontSize = 18.sp) }
                                     var vMenu by remember { mutableStateOf(false) }
                                     Box {
                                         Box(Modifier.size(34.dp).clickable { vMenu = true }, contentAlignment = Alignment.Center) { Text("⋮", color = layerInk, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
                                         DropdownMenu(vMenu, { vMenu = false }) {
+                                            DropdownMenuItem(text = { Text("Move up") }, onClick = { cb.vectorLayerAction(v.index, 4); vMenu = false; vTick++ })
+                                            DropdownMenuItem(text = { Text("Move down") }, onClick = { cb.vectorLayerAction(v.index, 5); vMenu = false; vTick++ })
                                             DropdownMenuItem(text = { Text(if (v.locked) "Unlock" else "Lock") }, onClick = { cb.vectorLayerAction(v.index, 2); vMenu = false; vTick++ })
                                             DropdownMenuItem(text = { Text("Rasterize (turn into pixels)") }, onClick = { cb.vectorLayerAction(v.index, 7); vMenu = false; vTick++ })
                                             DropdownMenuItem(text = { Text("Delete") }, onClick = { cb.vectorLayerAction(v.index, 3); vMenu = false; vTick++ })
@@ -2283,6 +2287,7 @@ private fun VectorShapeAttributes(s: EditorUiState, cb: EditorShellCallbacks, mo
     Column(modifier.clip(RoundedCornerShape(14.dp)).background(panel)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Shape Attributes Style" + if (info[0] > 1) " (${info[0]})" else "", color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
+            Text("✎ Draw", color = Color(0xFF5AB0FF), fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { cb.vectorAttrAction(8, 0) }.padding(horizontal = 10.dp, vertical = 6.dp))
             Box(Modifier.size(36.dp).clickable { cb.vectorAttrAction(7, 0) }, contentAlignment = Alignment.Center) { Text("✓", color = Color(0xFF4CD964), fontSize = 24.sp, fontWeight = FontWeight.Bold) }
         }
         when (tab) {
