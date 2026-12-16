@@ -472,6 +472,7 @@ class MemeCanvasView(context: Context) : View(context) {
     private var vectorDragLastX = 0f
     private var vectorDragLastY = 0f
     private var vectorActiveVertex: Pair<String, Int>? = null
+    private var vectorTapCandidate = false
     var selectedVectorNodeIndex: Int? = null
         private set
     /** Active Bézier control handle: object id, command index, handle kind (1=quad, 2=cubic-1, 3=cubic-2). */
@@ -898,7 +899,7 @@ class MemeCanvasView(context: Context) : View(context) {
     }
 
     private fun handleViewportGesture(event: MotionEvent): Boolean {
-        if (navSynthetic || selectionTransformMode || artwork == null) return false
+        if (navSynthetic || selectionTransformMode || panelXform != null || artwork == null) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> { navActive = false; navTapCandidate = false; return false }
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1159,13 +1160,14 @@ class MemeCanvasView(context: Context) : View(context) {
         val target = selectionMask ?: return
         saveSelectionUndo()
         val mode = when (selectionMode) {
-            SelectionMode.SET -> PorterDuff.Mode.SRC
+            SelectionMode.SET -> PorterDuff.Mode.SRC_OVER
             SelectionMode.ADD -> PorterDuff.Mode.SRC_OVER
             SelectionMode.SUBTRACT -> PorterDuff.Mode.DST_OUT
         }
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             xfermode = PorterDuffXfermode(mode)
         }
+        if (selectionMode == SelectionMode.SET) target.eraseColor(Color.TRANSPARENT)
         Canvas(target).drawBitmap(source, 0f, 0f, paint)
         paint.xfermode = null
         refreshSelectionState()
@@ -1937,10 +1939,26 @@ class MemeCanvasView(context: Context) : View(context) {
             lp.rewind()
             lp.moveTo(lassoPoints[0].x, lassoPoints[0].y)
             for (i in 1 until lassoPoints.size) lp.lineTo(lassoPoints[i].x, lassoPoints[i].y)
-            canvas.drawPath(lp, boundaryPaint)
+            // White under black dashes shows on any colour; divide by zoom to keep a constant on-screen size.
+            val sc = canvasScale().coerceAtLeast(0.01f); val dens = resources.displayMetrics.density
+            selectionMarchingPaint.strokeWidth = 1.5f * dens / sc
+            selectionMarchingPaint.pathEffect = null
+            selectionMarchingPaint.color = Color.WHITE; canvas.drawPath(lp, selectionMarchingPaint)
+            selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(5f * dens / sc, 4f * dens / sc), 0f)
+            selectionMarchingPaint.color = Color.BLACK; canvas.drawPath(lp, selectionMarchingPaint)
+            selectionMarchingPaint.pathEffect = null
         }
         // v4_34: no blue fill any more; the selection is shown by marching ants only (drawSelectionBoundary).
-        if (selectionOverlayVisible && hasSelection && !selectionTransformMode) drawSelectionBoundary(canvas)
+        if (selectionOverlayVisible && hasSelection && !selectionTransformMode) {
+            val moving = liftedLayer
+            if (moving == null) drawSelectionBoundary(canvas)
+            else if (!perspectiveMode && !meshMode && !liftWarped) {
+                val antsSave = canvas.save()
+                canvas.concat(liftMove); canvas.concat(moving.transform)
+                drawSelectionBoundary(canvas)
+                canvas.restoreToCount(antsSave)
+            }
+        }
         if (selectionTransformMode) drawFloatingSelection(canvas)
         if (transformMode && showTransformFrame) drawTransformFrame(canvas)
         if (perspectiveMode) drawPerspectiveFrame(canvas)
@@ -2157,8 +2175,7 @@ class MemeCanvasView(context: Context) : View(context) {
         selectionClipboardPixels?.takeUnless { it.isRecycled }?.recycle()
         selectionClipboardMask?.takeUnless { it.isRecycled }?.recycle()
         selectionClipboardPixels = bitmap.copy(Bitmap.Config.ARGB_8888, true).also { copy ->
-            val keep = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
-            Canvas(copy).drawBitmap(mask, 0f, 0f, keep)
+            clipToMask(Canvas(copy), mask)
         }
         selectionClipboardMask = mask.copy(Bitmap.Config.ARGB_8888, true)
         onSelectionStateChanged?.invoke()
@@ -2208,8 +2225,7 @@ class MemeCanvasView(context: Context) : View(context) {
         selectionTransformOriginal = bitmap.copy(Bitmap.Config.ARGB_8888, true)
         selectionMaskOriginal = mask.copy(Bitmap.Config.ARGB_8888, true)
         floatingSelection = bitmap.copy(Bitmap.Config.ARGB_8888, true).also { floating ->
-            val keep = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
-            Canvas(floating).drawBitmap(mask, 0f, 0f, keep); keep.xfermode = null
+            clipToMask(Canvas(floating), mask)
         }
         val erase = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
         Canvas(bitmap).drawBitmap(mask, 0f, 0f, erase); erase.xfermode = null
@@ -2262,6 +2278,41 @@ class MemeCanvasView(context: Context) : View(context) {
     }
 
     fun isSelectionTransformActive() = selectionTransformMode
+
+    /** Finger gestures for Translate Scale: (dx, dy, scale factor, rotation degrees) since the last begin. */
+    var onPanelGestureBegin: (() -> Unit)? = null
+    var onPanelGesture: ((Float, Float, Float, Float) -> Unit)? = null
+    var onPanelGestureEnd: (() -> Unit)? = null
+    private var panelFingerMid = PointF()
+    private var panelFingerDistance = 1f
+    private var panelFingerAngle = 0f
+    private var panelFingerRotating = false
+
+    private fun handlePanelGesture(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val lifting = if (action == MotionEvent.ACTION_POINTER_UP) event.actionIndex else -1
+        val ids = (0 until event.pointerCount).filter { it != lifting }.take(2)
+        val pts = ids.map { screenToDocument(event.getX(it), event.getY(it)) }
+        val mid = PointF(pts.map { it.x }.average().toFloat(), pts.map { it.y }.average().toFloat())
+        val distance = if (pts.size < 2) 1f else kotlin.math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y).coerceAtLeast(1f)
+        val angle = if (pts.size < 2) 0f else Math.toDegrees(kotlin.math.atan2((pts[1].y - pts[0].y).toDouble(), (pts[1].x - pts[0].x).toDouble())).toFloat()
+        when (action) {
+            // A finger added or lifted restarts from the current position, so nothing jumps.
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                panelFingerMid = mid; panelFingerDistance = distance; panelFingerAngle = angle; panelFingerRotating = false
+                onPanelGestureBegin?.invoke()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                var turn = CanvasAngleMath.normalizeDegrees(angle - panelFingerAngle)
+                if (kotlin.math.abs(turn) > 8f) panelFingerRotating = true   // ignore wobble while pinching
+                if (!panelFingerRotating) turn = 0f
+                onPanelGesture?.invoke(mid.x - panelFingerMid.x, mid.y - panelFingerMid.y, distance / panelFingerDistance, turn)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { onPanelGestureEnd?.invoke(); performClick() }
+        }
+        return true
+    }
 
     private fun updateSelectionTransform(event: MotionEvent, scale: Float) {
         if (!selectionTransformMode) return
@@ -2327,7 +2378,7 @@ class MemeCanvasView(context: Context) : View(context) {
             val size = documentSize(); floatArrayOf(size[0] / 2f, size[1] / 2f)
         } else {
             val b = transformLayerBounds(active)
-            floatArrayOf(b.centerX(), b.centerY()).also { activeStart.mapPoints(it) }
+            (if (active === liftedLayer) floatArrayOf(liftPivot.x, liftPivot.y) else floatArrayOf(b.centerX(), b.centerY())).also { activeStart.mapPoints(it) }
         }
         val s = (scalePercent / 100f).coerceAtLeast(0.01f)
         val delta = Matrix().apply { postScale(s, s, pivot[0], pivot[1]); postRotate(angleDegrees, pivot[0], pivot[1]); postTranslate(tx, ty) }
@@ -2342,6 +2393,7 @@ class MemeCanvasView(context: Context) : View(context) {
         panelXform = null; panelXformCheckpointed = false
         // Bake into pixels: brush strokes are written to the raw layer bitmap in canvas coordinates, so a leftover
         // layer matrix would make new strokes jump to a different place.
+        liftedLayer?.let { liftMove.postConcat(it.transform) }
         session.forEach { (layer, original) -> if (layer.transform != original) bakeLayerTransform(layer) }
         invalidateAllCanvasTiles(); invalidate(); publishHistoryState()
     }
@@ -2392,6 +2444,7 @@ class MemeCanvasView(context: Context) : View(context) {
         val result = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         engine.draw(Canvas(result), src, paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
         checkpointFor("Mesh Form")
+        if (liftedLayer != null) liftWarped = true
         val oldBitmap = when (layer) { is PaintLayer -> layer.bitmap; is ImageLayer -> layer.bitmap }
         val replacement = PaintLayer(layer.name, result, layer.visible, layer.locked, layer.opacity, alphaLocked = layer.alphaLocked, referenceLayer = layer.referenceLayer, stableId = layer.stableId)
         replacement.blendMode = layer.blendMode; replacement.clipToBelow = layer.clipToBelow; replacement.fx = layer.fx; replacement.screenTone = layer.screenTone
@@ -2477,6 +2530,7 @@ class MemeCanvasView(context: Context) : View(context) {
         layer.visible = perspectiveLayerWasVisible
         drawPerspectiveResult(Canvas(result), src)
         checkpointFor("Perspective Form")
+        if (liftedLayer != null) liftWarped = true
         val oldBitmap = when (layer) { is PaintLayer -> layer.bitmap; is ImageLayer -> layer.bitmap }
         val replacement = PaintLayer(layer.name, result, layer.visible, layer.locked, layer.opacity, alphaLocked = layer.alphaLocked, referenceLayer = layer.referenceLayer, stableId = layer.stableId)
         replacement.blendMode = layer.blendMode; replacement.clipToBelow = layer.clipToBelow; replacement.fx = layer.fx; replacement.screenTone = layer.screenTone
@@ -2634,6 +2688,36 @@ class MemeCanvasView(context: Context) : View(context) {
     private var liftedLayer: PaintLayer? = null
     private var liftSource: PaintLayer? = null
     private var liftSourceBackup: Bitmap? = null
+    private var liftPivot = PointF()
+    private val liftMove = Matrix()     // total Translate/Scale/Rotate applied to the lifted pixels
+    private var liftWarped = false      // Perspective / Mesh used: the outline can no longer follow
+    private var liftUndoEntry: Any? = null
+
+    /** Keeps only the pixels covered by [mask]. The layer makes DST_IN apply to the whole bitmap, not just the mask. */
+    private fun clipToMask(target: Canvas, mask: Bitmap) {
+        val save = target.saveLayer(null, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) })
+        target.drawBitmap(mask, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
+        target.restoreToCount(save)
+    }
+
+    private fun maskCenter(mask: Bitmap): PointF {
+        var l = mask.width; var t = mask.height; var r = -1; var b = -1
+        val row = IntArray(mask.width)
+        for (y in 0 until mask.height) {
+            mask.getPixels(row, 0, mask.width, 0, y, mask.width, 1)
+            for (x in row.indices) if (row[x] ushr 24 != 0) {
+                if (x < l) l = x; if (x > r) r = x; if (y < t) t = y; b = y
+            }
+        }
+        return if (r < 0) PointF(mask.width / 2f, mask.height / 2f) else PointF((l + r + 1) / 2f, (t + b + 1) / 2f)
+    }
+
+    /** Removes history steps made inside the Transform session, so one Undo reverts the whole move. */
+    private fun trimToLiftCheckpoint() {
+        val mark = liftUndoEntry ?: return
+        if (layerUndoStack.none { it === mark }) return
+        while (layerUndoStack.last() !== mark) disposeLayerSnapshot(layerUndoStack.removeLast())
+    }
 
     private fun liftSelectionForTransform(): Boolean {
         if (!hasSelection || liftedLayer != null) return false
@@ -2646,8 +2730,10 @@ class MemeCanvasView(context: Context) : View(context) {
         val lifted = layers.getOrNull(newIndex) as? PaintLayer ?: run { backup.recycle(); return false }
         lifted.name = "Selection"
         Canvas(lifted.bitmap).drawBitmap(src.bitmap, 0f, 0f, null)
-        val keep = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
-        Canvas(lifted.bitmap).drawBitmap(mask, 0f, 0f, keep); keep.xfermode = null
+        clipToMask(Canvas(lifted.bitmap), mask)
+        lifted.opacity = src.opacity; lifted.blendMode = src.blendMode
+        liftPivot = maskCenter(mask); liftMove.reset(); liftWarped = false
+        liftUndoEntry = layerUndoStack.lastOrNull()
         val erase = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
         Canvas(src.bitmap).drawBitmap(mask, 0f, 0f, erase); erase.xfermode = null
         liftedLayer = lifted; liftSource = src; liftSourceBackup = backup
@@ -2658,12 +2744,17 @@ class MemeCanvasView(context: Context) : View(context) {
     fun beginSelectionLift(): Boolean = hasSelection && liftSelectionForTransform()
     fun isSelectionLifted(): Boolean = liftedLayer != null
     fun endSelectionLift(apply: Boolean) {
-        val lifted = liftedLayer; val src = liftSource
-        if (lifted == null || src == null) return
+        val held = liftedLayer; val src = liftSource
+        if (held == null || src == null) return
+        // Perspective / Mesh replace the layer object, so look it up again by id.
+        val lifted = layers.filterIsInstance<PaintLayer>().firstOrNull { it.stableId == held.stableId } ?: held
+        liftedLayer = lifted
+        trimToLiftCheckpoint()
         if (apply) {
             bakeLayerTransform(lifted)
             if (!src.bitmap.isRecycled && !lifted.bitmap.isRecycled) Canvas(src.bitmap).drawBitmap(lifted.bitmap, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            dropLiftedLayer(); clearSelectionLayer()
+            dropLiftedLayer()
+            if (liftWarped) clearSelectionLayer() else moveSelectionMask(liftMove)
         } else {
             val backup = liftSourceBackup
             if (backup != null && !backup.isRecycled && !src.bitmap.isRecycled) {
@@ -2672,7 +2763,16 @@ class MemeCanvasView(context: Context) : View(context) {
             dropLiftedLayer()
             layerUndoStack.removeLastOrNull()?.let(::disposeLayerSnapshot)
         }
+        liftUndoEntry = null
         invalidate(); publishHistoryState()
+    }
+    private fun moveSelectionMask(matrix: Matrix) {
+        val old = selectionMask ?: return
+        if (matrix.isIdentity) return
+        val moved = Bitmap.createBitmap(old.width, old.height, Bitmap.Config.ALPHA_8)
+        Canvas(moved).drawBitmap(old, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        old.recycle(); selectionMask = moved; selectionCanvas = Canvas(moved)
+        refreshSelectionState()
     }
     private fun dropLiftedLayer() {
         val lifted = liftedLayer; val src = liftSource
@@ -3034,21 +3134,32 @@ class MemeCanvasView(context: Context) : View(context) {
 
     private fun drawVectorSelection(canvas: Canvas) {
         drawVectorFrameAndMarquee(canvas)
-        val boundsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(40,150,255); style = Paint.Style.STROKE; strokeWidth = 1.5f; pathEffect = DashPathEffect(floatArrayOf(6f,4f),0f) }
+        // Sizes are screen dp, so nodes stay the same size at any zoom.
+        val u = resources.displayMetrics.density / canvasScale()
+        val boundsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(40,150,255); style = Paint.Style.STROKE; strokeWidth = 1.5f*u; pathEffect = DashPathEffect(floatArrayOf(6f,4f),0f) }
         val nodePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.FILL }
-        val nodeEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(25,120,240); style = Paint.Style.STROKE; strokeWidth = 1.5f }
+        val nodeEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(25,120,240); style = Paint.Style.STROKE; strokeWidth = 1.5f*u }
         vectorDocument.layers.flatMap { it.objects }.filter { it.id in selectedVectorIds }.forEach { obj ->
             canvas.drawRect(obj.bounds(), boundsPaint)
             if (vectorVertexEdit) {
-                val handleLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.rgb(80,170,255); style=Paint.Style.STROKE; strokeWidth=1.4f }
+                val handleLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.rgb(80,170,255); style=Paint.Style.STROKE; strokeWidth=1.4f*u }
                 val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.rgb(255,190,70); style=Paint.Style.FILL }
                 obj.commands.forEachIndexed { index, command ->
                     val anchor = when(command) { is VectorCommand.Move -> PointF(command.x,command.y); is VectorCommand.Line -> PointF(command.x,command.y); is VectorCommand.Quad -> PointF(command.x,command.y); is VectorCommand.Cubic -> PointF(command.x,command.y); VectorCommand.Close -> null }
-                    anchor?.let { canvas.drawCircle(it.x,it.y,5f,nodePaint); canvas.drawCircle(it.x,it.y,5f,nodeEdge) }
                     when(command) {
-                        is VectorCommand.Quad -> { canvas.drawLine(command.cx,command.cy,command.x,command.y,handleLine); canvas.drawCircle(command.cx,command.cy,4f,handleFill) }
-                        is VectorCommand.Cubic -> { canvas.drawLine(command.c1x,command.c1y,command.x,command.y,handleLine); canvas.drawLine(command.c2x,command.c2y,command.x,command.y,handleLine); canvas.drawCircle(command.c1x,command.c1y,4f,handleFill); canvas.drawCircle(command.c2x,command.c2y,4f,handleFill) }
+                        is VectorCommand.Quad -> { canvas.drawLine(command.cx,command.cy,command.x,command.y,handleLine); canvas.drawCircle(command.cx,command.cy,7f*u,handleFill); canvas.drawCircle(command.cx,command.cy,7f*u,nodePaint.apply { style = Paint.Style.STROKE; strokeWidth = 1.5f*u }) }
+                        is VectorCommand.Cubic -> { vectorEndPoint(obj.commands.getOrNull(index - 1))?.let { canvas.drawLine(command.c1x,command.c1y,it.x,it.y,handleLine) }; canvas.drawLine(command.c2x,command.c2y,command.x,command.y,handleLine); canvas.drawCircle(command.c1x,command.c1y,7f*u,handleFill); canvas.drawCircle(command.c2x,command.c2y,7f*u,handleFill) }
                         else -> Unit
+                    }
+                }
+                val boxFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(25,120,240) }
+                val boxEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2f*u }
+                obj.commands.forEachIndexed { index, command ->
+                    vectorEndPoint(command)?.let {
+                        val half = 8f*u
+                        boxFill.color = if (index == selectedVectorNodeIndex) Color.rgb(255,140,0) else Color.rgb(25,120,240)
+                        canvas.drawRect(it.x-half, it.y-half, it.x+half, it.y+half, boxFill)
+                        canvas.drawRect(it.x-half, it.y-half, it.x+half, it.y+half, boxEdge)
                     }
                 }
             }
@@ -3056,52 +3167,86 @@ class MemeCanvasView(context: Context) : View(context) {
     }
     private fun findVectorObject(x: Float, y: Float): VectorObject? {
         val all = vectorDocument.layers.asReversed().filter { it.visible }.flatMap { it.objects.asReversed() }.filter { it.visible }
+        val reach = 16f * resources.displayMetrics.density / canvasScale()
         return all.firstOrNull { obj ->
-            val b = obj.bounds(); b.inset(-maxOf(12f,obj.style.strokeWidth*2f),-maxOf(12f,obj.style.strokeWidth*2f)); b.contains(x,y)
+            if (obj.style.fillColor != null && obj.bounds().contains(x, y)) return@firstOrNull true
+            val tolerance = reach + obj.style.strokeWidth / 2f
+            val measure = android.graphics.PathMeasure(obj.toPath(), false)
+            val pos = FloatArray(2); var near = false
+            do {
+                var d = 0f
+                while (!near && d <= measure.length) {
+                    measure.getPosTan(d, pos, null)
+                    near = kotlin.math.hypot(pos[0] - x, pos[1] - y) <= tolerance
+                    d += tolerance / 2f
+                }
+            } while (!near && measure.nextContour())
+            near
         }
     }
+    /** Ramer-Douglas-Peucker: drops touch samples that don't change the line, leaving a few editable nodes. */
+    private fun simplifyStroke(points: List<PointF>, tolerance: Float): List<PointF> {
+        if (points.size < 3) return points.toList()
+        val keep = BooleanArray(points.size); keep[0] = true; keep[points.lastIndex] = true
+        val ranges = ArrayList<Pair<Int, Int>>(); ranges.add(0 to points.lastIndex)
+        while (ranges.isNotEmpty()) {
+            val (from, to) = ranges.removeAt(ranges.lastIndex)
+            val a = points[from]; val b = points[to]
+            val dx = b.x - a.x; val dy = b.y - a.y; val len2 = dx * dx + dy * dy
+            var far = -1; var best = tolerance
+            for (i in from + 1 until to) {
+                val p = points[i]
+                val t = if (len2 > 0f) (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).coerceIn(0f, 1f) else 0f
+                val dist = kotlin.math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy)
+                if (dist > best) { best = dist; far = i }
+            }
+            if (far >= 0) { keep[far] = true; ranges.add(from to far); ranges.add(far to to) }
+        }
+        return points.filterIndexed { i, _ -> keep[i] }
+    }
     private fun nearestVectorVertex(obj: VectorObject, x: Float, y: Float): Int? {
-        var best = -1; var distance = 18f
+        var best = -1; var distance = 24f * resources.displayMetrics.density / canvasScale()
         obj.commands.forEachIndexed { index, c -> val p = when(c) { is VectorCommand.Move -> PointF(c.x,c.y); is VectorCommand.Line -> PointF(c.x,c.y); is VectorCommand.Quad -> PointF(c.x,c.y); is VectorCommand.Cubic -> PointF(c.x,c.y); VectorCommand.Close -> null }; if (p != null) { val d = kotlin.math.hypot(p.x-x,p.y-y); if (d < distance) { distance=d; best=index } } }
         return best.takeIf { it >= 0 }
     }
 
     private fun nearestVectorHandle(obj: VectorObject, x: Float, y: Float): Triple<Int,Int,Float>? {
         var best: Triple<Int,Int,Float>? = null
+        val reach = 20f * resources.displayMetrics.density / canvasScale()
         obj.commands.forEachIndexed { index, command ->
             val handles = when(command) {
                 is VectorCommand.Quad -> listOf(1 to PointF(command.cx,command.cy))
                 is VectorCommand.Cubic -> listOf(2 to PointF(command.c1x,command.c1y), 3 to PointF(command.c2x,command.c2y))
                 else -> emptyList()
             }
-            handles.forEach { (kind,p) -> val d=kotlin.math.hypot(p.x-x,p.y-y); if(d < (best?.third ?: 20f)) best=Triple(index,kind,d) }
+            handles.forEach { (kind,p) -> val d=kotlin.math.hypot(p.x-x,p.y-y); if(d < (best?.third ?: reach)) best=Triple(index,kind,d) }
         }
-        return best?.takeIf { it.third <= 20f }
+        return best?.takeIf { it.third <= reach }
     }
+    private fun vectorEndPoint(c: VectorCommand?): PointF? = when (c) {
+        is VectorCommand.Move -> PointF(c.x, c.y); is VectorCommand.Line -> PointF(c.x, c.y)
+        is VectorCommand.Quad -> PointF(c.x, c.y); is VectorCommand.Cubic -> PointF(c.x, c.y)
+        else -> null
+    }
+    /** c1 belongs to the previous node and c2 to this one; the partner handle sits across the same node. */
     private fun moveVectorHandle(obj: VectorObject, index: Int, kind: Int, dx: Float, dy: Float) {
-        if(index !in obj.commands.indices) return
-        val old = obj.commands[index]
-        obj.commands[index] = when(old) {
-            is VectorCommand.Quad -> if(kind==1) old.copy(cx=old.cx+dx,cy=old.cy+dy) else old
-            is VectorCommand.Cubic -> {
-                val ax = old.x; val ay = old.y
-                val movedX = if(kind==2) old.c1x+dx else old.c2x+dx
-                val movedY = if(kind==2) old.c1y+dy else old.c2y+dy
-                if (vectorHandleMode == "ANGULAR") {
-                    if(kind==2) old.copy(c1x=movedX,c1y=movedY) else old.copy(c2x=movedX,c2y=movedY)
-                } else {
-                    val otherX = if(kind==2) old.c2x else old.c1x
-                    val otherY = if(kind==2) old.c2y else old.c1y
-                    val vx=movedX-ax; val vy=movedY-ay
-                    val len=kotlin.math.hypot(vx.toDouble(),vy.toDouble()).toFloat().coerceAtLeast(0.001f)
-                    val oldLen=kotlin.math.hypot((otherX-ax).toDouble(),(otherY-ay).toDouble()).toFloat()
-                    val ux=vx/len; val uy=vy/len
-                    val oppositeLen=if(vectorHandleMode=="SMOOTH") len else oldLen
-                    if(kind==2) old.copy(c1x=movedX,c1y=movedY,c2x=ax-ux*oppositeLen,c2y=ay-uy*oppositeLen)
-                    else old.copy(c2x=movedX,c2y=movedY,c1x=ax-ux*oppositeLen,c1y=ay-uy*oppositeLen)
-                }
+        val old = obj.commands.getOrNull(index) ?: return
+        if (old is VectorCommand.Quad && kind == 1) obj.commands[index] = old.copy(cx = old.cx + dx, cy = old.cy + dy)
+        if (old is VectorCommand.Cubic) {
+            val x = (if (kind == 2) old.c1x else old.c2x) + dx
+            val y = (if (kind == 2) old.c1y else old.c2y) + dy
+            obj.commands[index] = if (kind == 2) old.copy(c1x = x, c1y = y) else old.copy(c2x = x, c2y = y)
+            val node = if (kind == 2) vectorEndPoint(obj.commands.getOrNull(index - 1)) else PointF(old.x, old.y)
+            val partnerIndex = if (kind == 2) index - 1 else index + 1
+            val partner = obj.commands.getOrNull(partnerIndex)
+            if (vectorHandleMode != "ANGULAR" && node != null && partner is VectorCommand.Cubic) {
+                val len = kotlin.math.hypot(x - node.x, y - node.y).coerceAtLeast(0.001f)
+                val px = if (kind == 2) partner.c2x else partner.c1x
+                val py = if (kind == 2) partner.c2y else partner.c1y
+                val other = if (vectorHandleMode == "SMOOTH") len else kotlin.math.hypot(px - node.x, py - node.y)
+                val nx = node.x - (x - node.x) / len * other; val ny = node.y - (y - node.y) / len * other
+                obj.commands[partnerIndex] = if (kind == 2) partner.copy(c2x = nx, c2y = ny) else partner.copy(c1x = nx, c1y = ny)
             }
-            else -> old
         }
         invalidate()
     }
@@ -3123,9 +3268,12 @@ class MemeCanvasView(context: Context) : View(context) {
             is VectorCommand.Move -> c.copy(x=c.x+dx,y=c.y+dy)
             is VectorCommand.Line -> c.copy(x=c.x+dx,y=c.y+dy)
             is VectorCommand.Quad -> c.copy(x=c.x+dx,y=c.y+dy)
-            is VectorCommand.Cubic -> c.copy(x=c.x+dx,y=c.y+dy)
+            is VectorCommand.Cubic -> c.copy(c2x=c.c2x+dx,c2y=c.c2y+dy,x=c.x+dx,y=c.y+dy)
             VectorCommand.Close -> c
-        }; invalidate()
+        }
+        val next = obj.commands.getOrNull(index + 1)
+        if (next is VectorCommand.Cubic) obj.commands[index + 1] = next.copy(c1x=next.c1x+dx,c1y=next.c1y+dy)
+        invalidate()
     }
     fun addAnchorToSelectedVector(): Boolean {
         val obj = vectorDocument.layers.asSequence().filter { !it.locked }.flatMap { it.objects.asSequence() }.firstOrNull { it.id in selectedVectorIds } ?: return false
@@ -3342,7 +3490,7 @@ class MemeCanvasView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (gradientCanvasEditLayerId == null && handleViewportGesture(event)) return true
-        if (activeTool == CanvasTool.FILL && !fillContinuous && !fillReplaying && !navSynthetic && !selectionTransformMode && gradientCanvasEditLayerId == null) {
+        if (activeTool == CanvasTool.FILL && !fillContinuous && !fillReplaying && !navSynthetic && !selectionTransformMode && panelXform == null && gradientCanvasEditLayerId == null) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> { clearPendingFill(); fillPendingDown = MotionEvent.obtain(event); return true }
                 MotionEvent.ACTION_MOVE -> {
@@ -3364,6 +3512,7 @@ class MemeCanvasView(context: Context) : View(context) {
         val docPoint = screenToDocument(event.x, event.y)
         val docX = docPoint.x
         val docY = docPoint.y
+        if (panelXform != null) return handlePanelGesture(event)
         if (gradientCanvasEditLayerId != null) return handleGradientCanvasEdit(event, docX, docY)
         if (handleStage27GuideEdit(event.actionMasked, docX, docY)) return true
         if (!shapeBrushReplay && activeTool == CanvasTool.VECTOR_SHAPE && shapeToolState?.let { it.activeShape != "OFF" || it.smartShapeEnabled } == true) {
@@ -3395,7 +3544,7 @@ class MemeCanvasView(context: Context) : View(context) {
                 MotionEvent.ACTION_UP -> {
                     if (vectorPenPoints.isNotEmpty()) {
                         checkpointFor("Draw Vector Pen")
-                        val points = vectorPenPoints.toList()
+                        val points = simplifyStroke(vectorPenPoints, 3f * resources.displayMetrics.density / scale)
                         val commands = mutableListOf<VectorCommand>(VectorCommand.Move(points.first().x, points.first().y))
                         if (points.size == 2) commands.add(VectorCommand.Line(points.last().x, points.last().y))
                         else if (points.size > 2) {
@@ -3403,8 +3552,12 @@ class MemeCanvasView(context: Context) : View(context) {
                             for (i in 0 until points.lastIndex) {
                                 val p0=points[(i-1).coerceAtLeast(0)]; val p1=points[i]
                                 val p2=points[i+1]; val p3=points[(i+2).coerceAtMost(points.lastIndex)]
-                                val c1x=p1.x+(p2.x-p0.x)/6f; val c1y=p1.y+(p2.y-p0.y)/6f
-                                val c2x=p2.x-(p3.x-p1.x)/6f; val c2y=p2.y-(p3.y-p1.y)/6f
+                                // Handles never exceed a third of the segment, so sparse nodes can't overshoot.
+                                val limit = kotlin.math.hypot(p2.x-p1.x, p2.y-p1.y) / 3f
+                                fun clamp(x: Float, y: Float): PointF { val len = kotlin.math.hypot(x, y); val k = if (len > limit && len > 0f) limit / len else 1f; return PointF(x * k, y * k) }
+                                val h1 = clamp((p2.x-p0.x)/6f, (p2.y-p0.y)/6f); val h2 = clamp((p3.x-p1.x)/6f, (p3.y-p1.y)/6f)
+                                val c1x=p1.x+h1.x; val c1y=p1.y+h1.y
+                                val c2x=p2.x-h2.x; val c2y=p2.y-h2.y
                                 commands.add(VectorCommand.Cubic(c1x,c1y,c2x,c2y,p2.x,p2.y))
                             }
                         }
@@ -3447,12 +3600,24 @@ class MemeCanvasView(context: Context) : View(context) {
                         if (fh in 0..8) { beginVectorFrameDrag(fh, docX, docY); invalidate(); return true }
                     }
                     val obj = if (vectorVertexEdit) vectorDocument.layers.flatMap { it.objects }.firstOrNull { it.id in selectedVectorIds } else null
-                    if (obj != null) { val handle=nearestVectorHandle(obj,docX,docY); if(handle!=null) vectorActiveHandle=Triple(obj.id,handle.first,handle.second) else { val vertex=nearestVectorVertex(obj,docX,docY); vectorActiveVertex=vertex?.let { obj.id to it }; if (vertex != null) selectedVectorNodeIndex = vertex } }
-                    if (vectorActiveVertex == null) {
+                    if (obj != null) {
+                        val handle = nearestVectorHandle(obj, docX, docY)
+                        val vertex = nearestVectorVertex(obj, docX, docY)
+                        val vertexDistance = vertex?.let { vectorEndPoint(obj.commands[it]) }?.let { kotlin.math.hypot(it.x - docX, it.y - docY) } ?: Float.MAX_VALUE
+                        if (handle != null && handle.third < vertexDistance) vectorActiveHandle = Triple(obj.id, handle.first, handle.second)
+                        else if (vertex != null) { vectorActiveVertex = obj.id to vertex; selectedVectorNodeIndex = vertex }
+                    }
+                    vectorTapCandidate = false
+                    if (vectorActiveVertex == null && vectorActiveHandle == null) {
                         val hit=findVectorObject(docX,docY)
+                        vectorTapCandidate = hit != null && !vectorVertexEdit && !vectorMultiSelect
                         // v4_32: a tap selects that shape (dragging a selected shape moves every selected shape); an empty drag starts a rectangle/lasso marquee.
                         if (hit != null) { if (hit.id !in selectedVectorIds) { selectedVectorIds.clear(); selectedVectorIds.add(hit.id) } }
-                        else { selectedVectorIds.clear(); vectorMarqueeActive = true; vectorMarqueePts.clear(); vectorMarqueePts.add(PointF(docX, docY)) }
+                        else {
+                            selectedVectorIds.clear(); selectedVectorNodeIndex = null
+                            if (vectorVertexEdit) { vectorVertexEdit = false; onVectorVertexEditToggled?.invoke(false) }
+                            vectorMarqueeActive = true; vectorMarqueePts.clear(); vectorMarqueePts.add(PointF(docX, docY))
+                        }
                     }
                     invalidate(); return true
                 }
@@ -3460,21 +3625,27 @@ class MemeCanvasView(context: Context) : View(context) {
                     if (vectorFrameHandle == -2) return true
                     if (vectorFrameHandle >= 0) { applyVectorFrameDrag(docX, docY); return true }
                     if (vectorMarqueeActive) { vectorMarqueePts.add(PointF(docX, docY)); invalidate(); return true }
+                    // Finger jitter during a tap must not nudge the shape.
+                    if (!vectorDragCheckpointed && kotlin.math.hypot(docX-vectorDragStartX, docY-vectorDragStartY) < 6f * resources.displayMetrics.density / scale) return true
+                    vectorTapCandidate = false
                     val dx=docX-vectorDragLastX; val dy=docY-vectorDragLastY
                     val vertex=vectorActiveVertex
                     val handle=vectorActiveHandle
-                    val willMove = (vectorVertexEdit && (vertex != null || handle != null)) || selectedVectorIds.isNotEmpty()
+                    val willMove = if (vectorVertexEdit) vertex != null || handle != null else selectedVectorIds.isNotEmpty()
                     if (willMove && (kotlin.math.abs(dx) > 0.001f || kotlin.math.abs(dy) > 0.001f) && !vectorDragCheckpointed) {
                         checkpointFor("Move Vector Objects")
                         vectorDragCheckpointed = true
                     }
                     if (vectorVertexEdit && handle != null) vectorDocument.layers.asSequence().flatMap { it.objects.asSequence() }.firstOrNull { it.id==handle.first }?.let { moveVectorHandle(it,handle.second,handle.third,dx,dy) }
                     else if (vectorVertexEdit && vertex != null) vectorDocument.layers.asSequence().flatMap { it.objects.asSequence() }.firstOrNull { it.id==vertex.first }?.let { moveVectorVertex(it,vertex.second,dx,dy) }
-                    else if (selectedVectorIds.isNotEmpty()) moveVectorObjects(dx,dy)
+                    else if (!vectorVertexEdit && selectedVectorIds.isNotEmpty()) moveVectorObjects(dx,dy)
                     vectorDragLastX=docX; vectorDragLastY=docY; return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (vectorMarqueeActive) finishVectorMarquee()
+                    // A tap on a line opens its nodes right away, so dragging reshapes instead of moving it.
+                    if (vectorTapCandidate && event.actionMasked == MotionEvent.ACTION_UP) { vectorVertexEdit = true; onVectorVertexEditToggled?.invoke(true) }
+                    vectorTapCandidate = false
                     vectorFrameHandle = -1; vectorFrameSnapshot.clear()
                     vectorDragCheckpointed = false; vectorActiveVertex=null; vectorActiveHandle=null; performClick(); invalidate(); return true
                 }

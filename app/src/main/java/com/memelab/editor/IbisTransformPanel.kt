@@ -95,6 +95,9 @@ class IbisTransformPanel(
         applyingSnapshot = true
         snap.forEachIndexed { k, v -> setters.getOrNull(k)?.invoke(v) }
         applyingSnapshot = false
+        // setValue only redraws the slider, so restore the values and repaint the canvas too.
+        tx = snap[0]; ty = snap[1]; scalePct = snap[2]; angle = snap[3]
+        preview()
         publishHistory()
     }
 
@@ -169,6 +172,19 @@ class IbisTransformPanel(
         })
         sheet.bringToFront()
         selectTab(Tab.TRANSLATE)
+        var start = floatArrayOf(0f, 0f, 100f, 0f)
+        canvas.onPanelGestureBegin = { start = floatArrayOf(tx, ty, scalePct, angle) }
+        canvas.onPanelGesture = { dx, dy, factor, turn ->
+            if (tab == Tab.TRANSLATE) {
+                val next = floatArrayOf(start[0] + dx, start[1] + dy, start[2] * factor, CanvasAngleMath.normalizeDegrees(start[3] + turn))
+                applyingSnapshot = true
+                next.forEachIndexed { k, v -> setters.getOrNull(k)?.invoke(v) }
+                applyingSnapshot = false
+                tx = next[0]; ty = next[1]; scalePct = next[2].coerceIn(10f, 400f); angle = next[3]
+                onAngleHud(null); preview()
+            }
+        }
+        canvas.onPanelGestureEnd = { commitSnapshot() }
     }
 
     fun dismissSilently() { close(apply = false, notify = false) }
@@ -200,6 +216,7 @@ class IbisTransformPanel(
     var lastClosedApplied = false
     private fun close(apply: Boolean, notify: Boolean = true) {
         lastClosedApplied = apply
+        canvas.onPanelGestureBegin = null; canvas.onPanelGesture = null; canvas.onPanelGestureEnd = null
         handler.removeCallbacks(hideHud); onAngleHud(null); onHistoryState(false, false)
         if (apply) commitCurrent() else {
             cancelCurrent()

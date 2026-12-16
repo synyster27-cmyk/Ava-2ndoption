@@ -85,7 +85,9 @@ class CanvasEditorBridge(
             canvas.activeTool == CanvasTool.EYEDROPPER -> "eyedropper"
             canvas.activeTool == CanvasTool.FRAME_DIVIDER -> "frame_divider"
             canvas.activeTool == CanvasTool.VECTOR_SHAPE -> "shape"
-            canvas.activeTool == CanvasTool.VECTOR_SELECT -> "transform"
+            canvas.activeTool == CanvasTool.VECTOR_PEN -> "vector_pen"
+            canvas.activeTool == CanvasTool.VECTOR_ERASER -> "vector_eraser"
+            canvas.activeTool == CanvasTool.VECTOR_SELECT -> if (canvas.vectorVertexEdit) "vector_vertex_edit" else "vector_select"
             canvas.activeTool == CanvasTool.HEALING_CLONE -> if (canvas.healingCloneMode == "Healing") "healing" else "clone"
             canvas.activeTool == CanvasTool.SURROUNDING_FILL || canvas.activeTool == CanvasTool.SURROUNDING_ERASER -> "bucket"
             canvas.activeTool == CanvasTool.SPECIAL_LASSO_FILL || canvas.activeTool == CanvasTool.SPECIAL_LASSO_ERASER ||

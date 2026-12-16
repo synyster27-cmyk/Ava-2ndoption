@@ -332,7 +332,7 @@ class MainActivity : ComponentActivity() {
                 canvas.activeTool == CanvasTool.FRAME_DIVIDER -> "frame_divider"
                 canvas.activeTool == CanvasTool.VECTOR_PEN -> "vector_pen"
                 canvas.activeTool == CanvasTool.VECTOR_ERASER -> "vector_eraser"
-                canvas.activeTool == CanvasTool.VECTOR_SELECT -> "vector_select"
+                canvas.activeTool == CanvasTool.VECTOR_SELECT -> if (canvas.vectorVertexEdit) "vector_vertex_edit" else "vector_select"
                 else -> "brush"
             }) }
         } }
@@ -360,16 +360,8 @@ class MainActivity : ComponentActivity() {
         canvas.onVectorVertexEditToggled = { on -> runOnUiThread {
             composeEditorState.update { it.copy(activeTool = if (on) "vector_vertex_edit" else "vector_select", openPopover = if (on) EditorPopover.TOOL_PROPERTIES else null) }
         } }
-        canvas.onVectorStrokeCommitted = { id ->
-            runOnUiThread {
-                // Select the new shape and move to the Select tool so it can be edited straight away.
-                canvas.selectedVectorIds.clear(); canvas.selectedVectorIds.add(id)
-                canvas.vectorVertexEdit = false
-                canvas.activeTool = CanvasTool.VECTOR_SELECT
-                if (::composeEditorState.isInitialized) composeEditorState.update { it.copy(activeTool = "vector_select", openPopover = null) }
-                canvas.invalidate()
-            }
-        }
+        // Like ibis, the Vector Pen stays active after a stroke; pick the arrow to select and edit.
+        canvas.onVectorStrokeCommitted = { runOnUiThread { refreshComposeLayers() } }
         canvas.onLayersInitialized = { runOnUiThread { refreshComposeLayers() } }
         canvas.onHistoryChanged = { canUndo, canRedo ->
             runOnUiThread {
@@ -719,6 +711,7 @@ class MainActivity : ComponentActivity() {
             vectorLayerAction = { index, action ->
                 when (action) {
                     0 -> if (canvas.selectVectorLayer(index)) {
+                        canvas.setSelectionLayerActive(false)
                         val tool = composeEditorState.state.activeTool
                         composeEditorState.update { it.copy(selectionLayerActive = false) }
                         if (!tool.startsWith("vector")) {
@@ -736,6 +729,7 @@ class MainActivity : ComponentActivity() {
                     4 -> canvas.moveVectorLayer(index, 1)
                     5 -> canvas.moveVectorLayer(index, -1)
                     6 -> {
+                        canvas.setSelectionLayerActive(false)
                         canvas.addVectorLayer("Vector layer ${canvas.vectorDocument.layers.size + 1}")
                         canvas.eraserEnabled = false; canvas.vectorVertexEdit = false; canvas.activeTool = CanvasTool.VECTOR_PEN
                         composeEditorState.update { it.copy(activeTool = "vector_pen", openPopover = EditorPopover.TOOL_PROPERTIES) }
