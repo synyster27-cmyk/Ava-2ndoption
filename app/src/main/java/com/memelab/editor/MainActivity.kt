@@ -153,7 +153,7 @@ class MainActivity : ComponentActivity() {
     private val rulerState = RulerState()
     private val selectionState = SelectionState()
     private var selectionOverlayShown = true
-    private var selectionRestrictionOn = false
+    private var selectionRestrictionOn = true
     private var mainToolbarExpanded = true
     private var selectedBrushStyle = BrushStyle.PEN
     private val brushPresetPrefs by lazy { getSharedPreferences("ava_brush_presets_v1", MODE_PRIVATE) }
@@ -234,6 +234,13 @@ class MainActivity : ComponentActivity() {
             (if (android.os.Build.VERSION.SDK_INT >= 26) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
         flags = if (!classic) flags and lightFlags.inv() else flags or lightFlags
         window.decorView.systemUiVisibility = flags
+    }
+
+    /** Editor -> gallery: the editor eases out while the gallery zooms back in. */
+    override fun finish() {
+        super.finish()
+        if (android.os.Build.VERSION.SDK_INT >= 34) overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.gallery_enter, R.anim.editor_exit)
+        else @Suppress("DEPRECATION") overridePendingTransition(R.anim.gallery_enter, R.anim.editor_exit)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -711,7 +718,13 @@ class MainActivity : ComponentActivity() {
                     3 -> canvas.deleteVectorLayer(index)
                     4 -> canvas.moveVectorLayer(index, 1)
                     5 -> canvas.moveVectorLayer(index, -1)
-                    6 -> { canvas.addVectorLayer("Vector layer ${canvas.vectorDocument.layers.size + 1}"); info("Vector layer added. Draw with the Vector tool.") }
+                    6 -> {
+                        canvas.addVectorLayer("Vector layer ${canvas.vectorDocument.layers.size + 1}")
+                        canvas.eraserEnabled = false; canvas.vectorVertexEdit = false; canvas.activeTool = CanvasTool.VECTOR_PEN
+                        composeEditorState.update { it.copy(activeTool = "vector_pen", openPopover = EditorPopover.TOOL_PROPERTIES) }
+                        canvasEditorBridge.publishTool()
+                        info("Vector layer added. Draw shapes with the Vector Pen.")
+                    }
                     7 -> { if (!canvas.rasterizeVectorLayer(index)) info("Could not rasterize this vector layer.") else refreshComposeLayers() }
                 }
             },
@@ -837,6 +850,47 @@ class MainActivity : ComponentActivity() {
                 refreshComposeLayers()
             },
             selectSelectionLayer = { canvas.setSelectionLayerActive(true); refreshComposeLayers() },
+            vectorSelectionInfo = { canvas.vectorSelectionInfo() },
+            vectorAttrAction = { kind, value ->
+                when (kind) {
+                    0 -> canvas.updateSelectedVectorStyle(width = value / 10f)
+                    1 -> canvas.updateSelectedVectorStyle(color = canvas.brushColor)
+                    2 -> canvas.setSelectedVectorFill(canvas.brushColor)
+                    3 -> canvas.setSelectedVectorFill(null)
+                    4 -> canvas.moveSelectedVectorToFront()
+                    5 -> canvas.moveSelectedVectorToBack()
+                    6 -> canvas.deleteSelectedVectorObjects()
+                    7 -> canvas.clearVectorSelection()
+                }
+            },
+            eyedropperMode = { if (canvas.eyedropperSampleMode == "Current Layer") 0 else 1 },
+            eyedropperBar = { which ->
+                when (which) {
+                    0 -> canvas.eyedropperSampleMode = "Current Layer"
+                    1 -> canvas.eyedropperSampleMode = "Canvas"
+                    2 -> showEyedropperAdvancedSettings()
+                }
+            },
+            lassoInfo = {
+                intArrayOf(
+                    when (canvas.selectionMode) { SelectionMode.ADD -> 1; SelectionMode.SUBTRACT -> 2; else -> 0 },
+                    if (canvas.isSelectionTransformActive()) 1 else 0,
+                    if (canvas.hasActiveSelection()) 1 else 0
+                )
+            },
+            lassoAction = { which ->
+                when (which) {
+                    0 -> canvas.setSelectionMode(SelectionMode.SET)
+                    1 -> canvas.setSelectionMode(SelectionMode.ADD)
+                    2 -> canvas.setSelectionMode(SelectionMode.SUBTRACT)
+                    3 -> TOOLS_LIST.firstOrNull { it.id == "transform" }?.let { handleToolSelection(it) }
+                    4 -> canvas.invertSelectionLayer()
+                    5 -> canvas.clearSelectionLayer()
+                    6 -> if (!canvas.confirmSelectionTransform()) info("No selection move is active")
+                    7 -> canvas.cancelSelectionTransform()
+                }
+                refreshComposeLayers()
+            },
             canvasWidthPx = { canvas.width },
             addText = { spec ->
                 val newTextLayer = canvas.addTextLayer(
@@ -3711,7 +3765,7 @@ class MainActivity : ComponentActivity() {
                 canvas.eraserEnabled = false
                 canvas.activeTool = CanvasTool.LASSO
                 canvas.setSelectionEditing(false)
-                composeEditorState.update { it.copy(activeTool = "lasso", openPopover = EditorPopover.TOOL_PROPERTIES) }
+                composeEditorState.update { it.copy(activeTool = "lasso", openPopover = null) }
                 canvasEditorBridge.publishTool()
             }
             "filter" -> {
@@ -3744,7 +3798,7 @@ class MainActivity : ComponentActivity() {
                 canvas.eyedropperReturnEraserEnabled = canvas.eraserEnabled
                 canvas.eraserEnabled = false
                 canvas.activeTool = CanvasTool.EYEDROPPER
-                composeEditorState.update { it.copy(activeTool = "eyedropper", isEyedropperActive = true, openPopover = EditorPopover.TOOL_PROPERTIES) }
+                composeEditorState.update { it.copy(activeTool = "eyedropper", isEyedropperActive = true, openPopover = null) }
                 canvasEditorBridge.publishTool()
                 info("Eyedropper ready. Tap the canvas to sample a color.")
             }

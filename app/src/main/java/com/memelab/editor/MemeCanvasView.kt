@@ -519,6 +519,8 @@ class MemeCanvasView(context: Context) : View(context) {
     private val materialPreviewBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val overlayIdentityMatrix = Matrix()
     private val lassoPreviewPath = Path()
+    private val vectorPenPreviewPath = Path()
+    private val vectorPenPreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
     private val lassoPreviewTools = setOf(CanvasTool.LASSO, CanvasTool.POLYGONAL_LASSO, CanvasTool.MAGNETIC_LASSO, CanvasTool.SURROUNDING_FILL, CanvasTool.SURROUNDING_ERASER)
     private val sizePreviewTools = setOf(CanvasTool.BRUSH, CanvasTool.SMUDGE, CanvasTool.SOFTEN, CanvasTool.HEALING_CLONE, CanvasTool.SPECIAL_LIQUIFY, CanvasTool.SPECIAL_COPY)
     private val brushOutlineTools = setOf(CanvasTool.BRUSH, CanvasTool.SMUDGE, CanvasTool.SOFTEN)
@@ -669,7 +671,7 @@ class MemeCanvasView(context: Context) : View(context) {
     private var selectionEditing = false
     private var selectionErase = false
     private var selectionOverlayVisible = true
-    private var selectionRestriction = false
+    private var selectionRestriction = true // v4_22: like ibis, an active selection limits drawing/fill/erase to the selected area
     private var hasSelection = false
     var selectionMode: SelectionMode = SelectionMode.SET
         private set
@@ -1039,7 +1041,10 @@ class MemeCanvasView(context: Context) : View(context) {
     }
 
     private fun ensureSelectionMask() {
-        val w = width; val h = height
+        // v4_23: the selection mask must match the DOCUMENT, not the on-screen view. It used to be view-sized, so on a large
+        // canvas lasso/selection areas were clipped, misplaced and wiped whenever the view size changed.
+        if (artwork == null && layers.isEmpty()) return
+        val w = documentWidth; val h = documentHeight
         if (w <= 0 || h <= 0) return
         if (selectionMask?.let { !it.isRecycled && it.width == w && it.height == h } == true) return
         selectionMask?.takeUnless { it.isRecycled }?.recycle()
@@ -1915,6 +1920,14 @@ class MemeCanvasView(context: Context) : View(context) {
         if (activeTool == CanvasTool.BRUSH && brushStrokeInProgress) drawBrushSymmetryPreview(canvas)
         drawStage21RulerOverlay(canvas, docWidth, docHeight)
         vectorDocument.render(canvas)
+        if (activeTool == CanvasTool.VECTOR_PEN && vectorPenPoints.size > 1) {
+            // v4_27: live preview while dragging (the stroke used to appear only after lifting the finger).
+            val vp = vectorPenPreviewPath; vp.rewind()
+            vp.moveTo(vectorPenPoints[0].x, vectorPenPoints[0].y)
+            for (i in 1 until vectorPenPoints.size) vp.lineTo(vectorPenPoints[i].x, vectorPenPoints[i].y)
+            vectorPenPreviewPaint.color = brushColor; vectorPenPreviewPaint.strokeWidth = brushSize.coerceAtLeast(0.5f)
+            canvas.drawPath(vp, vectorPenPreviewPaint)
+        }
         if (shapeGestureActive) drawShapePreview(canvas)
         if (activeTool == CanvasTool.VECTOR_SELECT) drawVectorSelection(canvas)
         if (activeTool in lassoPreviewTools && lassoPoints.size > 1) {
@@ -2603,8 +2616,47 @@ class MemeCanvasView(context: Context) : View(context) {
         invalidate()
     }
 
+    // v4_25: with a selection, Transform moves only the selected pixels (like ibis). They are lifted into a temporary layer
+    // above the source; Apply merges them back into the source, Cancel restores the source from a backup.
+    private var liftedLayer: PaintLayer? = null
+    private var liftSource: PaintLayer? = null
+    private var liftSourceBackup: Bitmap? = null
+
+    private fun liftSelectionForTransform(): Boolean {
+        if (!hasSelection || liftedLayer != null) return false
+        val src = layers.getOrNull(activeLayerIndex) as? PaintLayer ?: return false
+        if (src.locked || !src.transform.isIdentity || !src.bitmap.isMutable || src.bitmap.isRecycled) return false
+        val mask = selectionMask?.takeUnless { it.isRecycled } ?: return false
+        if (mask.width != src.bitmap.width || mask.height != src.bitmap.height) return false
+        val backup = try { src.bitmap.copy(Bitmap.Config.ARGB_8888, false) } catch (e: OutOfMemoryError) { return false } ?: return false
+        val newIndex = addPaintLayerAbove(activeLayerIndex)
+        val lifted = layers.getOrNull(newIndex) as? PaintLayer ?: run { backup.recycle(); return false }
+        lifted.name = "Selection"
+        Canvas(lifted.bitmap).drawBitmap(src.bitmap, 0f, 0f, null)
+        val keep = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
+        Canvas(lifted.bitmap).drawBitmap(mask, 0f, 0f, keep); keep.xfermode = null
+        val erase = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
+        Canvas(src.bitmap).drawBitmap(mask, 0f, 0f, erase); erase.xfermode = null
+        liftedLayer = lifted; liftSource = src; liftSourceBackup = backup
+        invalidateAllCanvasTiles()
+        return true
+    }
+    private fun dropLiftedLayer() {
+        val lifted = liftedLayer; val src = liftSource
+        if (lifted != null) {
+            layers.remove(lifted)
+            layerTreeModel?.let { tree -> findTreeLeaf(tree.roots, lifted)?.let { node -> (tree.findParent(node) ?: tree.roots).remove(node) } }
+            if (!lifted.bitmap.isRecycled) lifted.bitmap.recycle()
+        }
+        liftSourceBackup?.takeUnless { it.isRecycled }?.recycle()
+        liftedLayer = null; liftSource = null; liftSourceBackup = null
+        if (src != null) activeLayerIndex = layers.indexOf(src).coerceAtLeast(0)
+        invalidateAllCanvasTiles()
+    }
+
     /** Enables the direct-manipulation transform frame for the selected layer. */
     fun beginGestureTransform() {
+        val lifted = liftSelectionForTransform()
         val layer = layers.getOrNull(activeLayerIndex)
         transformSessionStartMatrix = layer?.let { Matrix(it.transform) } ?: Matrix()
         transformMode = true; transformGesture = TransformGesture.NONE
@@ -2614,7 +2666,7 @@ class MemeCanvasView(context: Context) : View(context) {
             (initialBounds[1]+initialBounds[3]+initialBounds[5]+initialBounds[7])/4f
         ) else PointF(0f,0f)
         transformSessionStartPivot = PointF(transformPivot.x, transformPivot.y)
-        transformUndoCheckpointed = false
+        transformUndoCheckpointed = lifted // the lift already took the undo checkpoint
         invalidate()
     }
     fun isGestureTransformActive() = transformMode
@@ -2652,7 +2704,12 @@ class MemeCanvasView(context: Context) : View(context) {
         val wasActive = transformMode
         transformMode = false; transformGesture = TransformGesture.NONE; transformActiveHandle = -1; transformUndoCheckpointed = false
         if (wasActive) { layers.getOrNull(activeLayerIndex)?.let { bakeLayerTransform(it) }; invalidateAllCanvasTiles() }
-        invalidate()
+        val lifted = liftedLayer; val src = liftSource
+        if (lifted != null && src != null) {
+            if (!src.bitmap.isRecycled && !lifted.bitmap.isRecycled) Canvas(src.bitmap).drawBitmap(lifted.bitmap, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            dropLiftedLayer(); clearSelectionLayer()
+        }
+        invalidate(); publishHistoryState()
     }
     /** Restore the matrix captured when transform mode began. */
     fun cancelGestureTransform() {
@@ -2661,7 +2718,13 @@ class MemeCanvasView(context: Context) : View(context) {
         if (transformUndoCheckpointed) layerUndoStack.removeLastOrNull()?.let(::disposeLayerSnapshot)
         transformPivot.set(transformSessionStartPivot.x, transformSessionStartPivot.y)
         transformUndoCheckpointed = false; transformActiveHandle = -1
-        transformMode = false; transformGesture = TransformGesture.NONE; invalidate()
+        transformMode = false; transformGesture = TransformGesture.NONE
+        val src = liftSource; val backup = liftSourceBackup
+        if (liftedLayer != null && src != null && backup != null && !backup.isRecycled && !src.bitmap.isRecycled) {
+            val c = Canvas(src.bitmap); c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR); c.drawBitmap(backup, 0f, 0f, null)
+            dropLiftedLayer()
+        }
+        invalidate(); publishHistoryState()
     }
     private fun activeTransformBounds(): RectF? {
         val layer = layers.getOrNull(activeLayerIndex) ?: return null
@@ -2959,6 +3022,19 @@ class MemeCanvasView(context: Context) : View(context) {
         objects.forEach { o -> color?.let { o.style.strokeColor=it }; width?.let { o.style.strokeWidth=it.coerceIn(0.25f,256f) }; alpha?.let { o.style.alpha=it.coerceIn(0,255) } }
         invalidate(); return true
     }
+    /** [count, width x10, line colour, fill colour, has fill] of the first selected vector shape (count 0 when none). */
+    fun vectorSelectionInfo(): List<Int> {
+        val objs = vectorDocument.layers.flatMap { it.objects }.filter { it.id in selectedVectorIds }
+        val o = objs.firstOrNull() ?: return listOf(0, 0, 0, 0, 0)
+        return listOf(objs.size, (o.style.strokeWidth * 10f).toInt(), o.style.strokeColor, o.style.fillColor ?: 0, if (o.style.fillColor != null) 1 else 0)
+    }
+    fun setSelectedVectorFill(color: Int?): Boolean {
+        val objects = vectorDocument.layers.filter { !it.locked }.flatMap { it.objects }.filter { it.id in selectedVectorIds }
+        if (objects.isEmpty()) return false
+        checkpointFor("Change Vector Fill")
+        objects.forEach { it.style.fillColor = color }
+        invalidate(); return true
+    }
     fun clearVectorSelection() { selectedVectorIds.clear(); vectorActiveVertex=null; vectorActiveHandle=null; selectedVectorNodeIndex=null; invalidate() }
     fun selectAllVectorObjects() { selectedVectorIds.clear(); vectorDocument.layers.forEach { l -> l.objects.filter { it.visible }.forEach { selectedVectorIds.add(it.id) } }; invalidate() }
     fun deleteSelectedVectorObjects(): Boolean { if (selectedVectorIds.isEmpty()) return false; checkpointFor("Delete Vector Objects"); vectorDocument.layers.forEach { it.objects.removeAll { o -> o.id in selectedVectorIds } }; clearVectorSelection(); return true }
@@ -3136,6 +3212,14 @@ class MemeCanvasView(context: Context) : View(context) {
                 MotionEvent.ACTION_DOWN -> {
                     vectorPenPoints.clear()
                     vectorPenPoints.add(PointF(docX, docY))
+                    val vLayer = vectorDocument.activeLayer()
+                    val why = when {
+                        vLayer == null -> "No vector layer yet. Open Layers and tap + Add under Vector layers."
+                        vLayer.locked -> "This vector layer is locked. Unlock it in the Layers panel."
+                        !vLayer.visible -> "This vector layer is hidden. Tap its eye in the Layers panel."
+                        else -> null
+                    }
+                    if (why != null) android.widget.Toast.makeText(context, why, android.widget.Toast.LENGTH_SHORT).show()
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {

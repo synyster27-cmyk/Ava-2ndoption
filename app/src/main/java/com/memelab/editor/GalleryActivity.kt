@@ -292,10 +292,14 @@ class GalleryActivity : Activity() {
 
     // ── actions ──────────────────────────────────────────────────────────────────
 
+    /** Gallery -> editor: the editor eases in (fade + slight zoom) while the gallery fades out. */
+    private fun editorTransition(): android.os.Bundle? =
+        android.app.ActivityOptions.makeCustomAnimation(this, R.anim.editor_enter, R.anim.gallery_exit).toBundle()
+
     private fun edit(e: GalleryStore.Entry) {
         startActivity(Intent(this, MainActivity::class.java)
             .putExtra(GalleryStore.EXTRA_ID, e.id)
-            .putExtra(GalleryStore.EXTRA_MODE, GalleryStore.MODE_EDIT))
+            .putExtra(GalleryStore.EXTRA_MODE, GalleryStore.MODE_EDIT), editorTransition())
     }
 
     /** Custom artwork action sheet; avoids the stock Android list-dialog appearance. */
@@ -614,7 +618,7 @@ class GalleryActivity : Activity() {
         startActivity(Intent(this, MainActivity::class.java)
             .putExtra(GalleryStore.EXTRA_ID, entry.id)
             .putExtra(GalleryStore.EXTRA_MODE, GalleryStore.MODE_NEW)
-            .putExtra(GalleryStore.EXTRA_IMPORT_URI, uri.toString()))
+            .putExtra(GalleryStore.EXTRA_IMPORT_URI, uri.toString()), editorTransition())
     }
 
     private fun showCustomSize() {
@@ -645,7 +649,7 @@ class GalleryActivity : Activity() {
         val entry = store.create(width, height, Color.WHITE)
         startActivity(Intent(this, MainActivity::class.java)
             .putExtra(GalleryStore.EXTRA_ID, entry.id)
-            .putExtra(GalleryStore.EXTRA_MODE, GalleryStore.MODE_NEW))
+            .putExtra(GalleryStore.EXTRA_MODE, GalleryStore.MODE_NEW), editorTransition())
     }
 
     private fun dialog() = AlertDialog.Builder(ContextThemeWrapper(this, AppUiTheme.alertDialogStyle()))

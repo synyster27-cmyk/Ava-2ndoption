@@ -175,6 +175,18 @@ class EditorViewModel(initial: EditorUiState = EditorUiState()) : ViewModel() {
 }
 
 data class EditorShellCallbacks(
+    /** [count, line width x10, line colour, fill colour, has fill 0/1] of the selected vector shapes (count 0 = none). */
+    val vectorSelectionInfo: () -> List<Int> = { listOf(0, 0, 0, 0, 0) },
+    /** 0 line width (value = px x10), 1 line = current colour, 2 fill = current colour, 3 remove fill, 4 bring to front, 5 send to back, 6 delete, 7 done. */
+    val vectorAttrAction: (Int, Int) -> Unit = { _, _ -> },
+    /** Eyedropper sampling source: 0 = Current Layer, 1 = Canvas. */
+    val eyedropperMode: () -> Int = { 1 },
+    /** 0 = Current Layer, 1 = Canvas, 2 = open advanced eyedropper settings. */
+    val eyedropperBar: (Int) -> Unit = {},
+    /** [selection mode 0 new / 1 add / 2 subtract, floating selection 0/1, has selection 0/1] for the Lasso bar. */
+    val lassoInfo: () -> IntArray = { intArrayOf(0, 0, 0) },
+    /** 0 new, 1 add, 2 subtract, 3 move, 4 cut, 5 deselect, 6 apply move, 7 cancel move, 8 copy. */
+    val lassoAction: (Int) -> Unit = {},
     val vectorLayers: () -> List<VectorLayerItem> = { emptyList() },
     /** action: 0 select, 1 show/hide, 2 lock, 3 delete, 4 move up, 5 move down, 6 add layer, 7 rasterize. */
     val vectorLayerAction: (Int, Int) -> Unit = { _, _ -> },
@@ -310,6 +322,24 @@ private fun AvaEditorShellContent(viewModel: EditorViewModel, callbacks: EditorS
             // Reserve the navigation bar area.
             Box(Modifier.fillMaxWidth().windowInsetsBottomHeight(WindowInsets.navigationBars).background(IbisSystemBar))
         }
+        if (s.activeTool == "lasso" && s.openPopover == null && !chromeHidden) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().windowInsetsPadding(WindowInsets.systemBars).padding(horizontal = 10.dp).padding(bottom = bottomDockOffset + 4.dp),
+                contentAlignment = Alignment.BottomCenter
+            ) { LassoBar(s, callbacks, Modifier.pointerInput(Unit) {}) }
+        }
+        if (s.activeTool == "eyedropper" && s.openPopover == null && !chromeHidden) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().windowInsetsPadding(WindowInsets.systemBars).padding(horizontal = 10.dp).padding(bottom = bottomDockOffset + 4.dp),
+                contentAlignment = Alignment.BottomCenter
+            ) { EyedropperBar(callbacks, Modifier.pointerInput(Unit) {}) }
+        }
+        if ((s.activeTool == "vector_select" || s.activeTool == "vector_vertex_edit") && !chromeHidden) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().windowInsetsPadding(WindowInsets.systemBars).padding(horizontal = 10.dp).padding(bottom = bottomDockOffset + 190.dp),
+                contentAlignment = Alignment.BottomCenter
+            ) { VectorShapeAttributes(s, callbacks, Modifier.widthIn(max = 560.dp).pointerInput(Unit) {}) }
+        }
         if (headerEffect != 0) HeaderEffectOverlay(headerEffect, headerEffectKey) { headerEffect = 0 }
         if (s.isTransformMode) {
             // ibis keeps only undo/redo on screen during Transform; here they step through the panel's changes.
@@ -375,7 +405,7 @@ private fun AvaEditorShellContent(viewModel: EditorViewModel, callbacks: EditorS
                         anchorCenterX = maxWidth * (1.5f / 8f),
                         onPick = { id ->
                             callbacks.pickTool(id)
-                            if (id == "vector") viewModel.update { it.copy(activeTool = "vector_pen", openPopover = EditorPopover.TOOL_PROPERTIES) } else viewModel.update { it.copy(activeTool = id, openPopover = if (id == "brush" || id == "eraser" || id == "smudge" || id == "magic_wand" || id == "select_by_color" || id == "bucket" || id == "blur" || id == "eyedropper" || id == "lasso" || id == "healing" || id == "clone") EditorPopover.TOOL_PROPERTIES else null) }
+                            if (id == "vector") viewModel.update { it.copy(activeTool = "vector_pen", openPopover = EditorPopover.TOOL_PROPERTIES) } else viewModel.update { it.copy(activeTool = id, openPopover = if (id == "brush" || id == "eraser" || id == "smudge" || id == "magic_wand" || id == "select_by_color" || id == "bucket" || id == "blur" || id == "healing" || id == "clone") EditorPopover.TOOL_PROPERTIES else null) }
                         },
                         modifier = Modifier.align(Alignment.BottomStart).navigationBarsPadding().padding(start = 8.dp, bottom = bottomDockOffset)
                     )
@@ -717,7 +747,23 @@ private fun AlbarrHeader(onSparkle: () -> Unit, onBadge: () -> Unit) {
                     .clickable(indication = null, interactionSource = noRipple) { onBadge() }.padding(horizontal = 7.dp, vertical = 1.dp),
                 color = Color(0xFF2A1733), fontSize = 11.sp, fontWeight = FontWeight.Bold
             )
-            Text("✨", Modifier.padding(start = 10.dp).clickable(indication = null, interactionSource = noRipple) { onSparkle() }, fontSize = 22.sp)
+            // Idle twinkle: the sparkle gently pulses and fades, like a blinking star.
+            val twinkle = androidx.compose.animation.core.rememberInfiniteTransition(label = "sparkle")
+            val twinkleScale by twinkle.animateFloat(
+                initialValue = 0.80f, targetValue = 1.18f,
+                animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                    androidx.compose.animation.core.tween(900, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+                    androidx.compose.animation.core.RepeatMode.Reverse
+                ), label = "sparkleScale"
+            )
+            val twinkleAlpha by twinkle.animateFloat(
+                initialValue = 0.45f, targetValue = 1f,
+                animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                    androidx.compose.animation.core.tween(900, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+                    androidx.compose.animation.core.RepeatMode.Reverse
+                ), label = "sparkleAlpha"
+            )
+            Text("✨", Modifier.padding(start = 10.dp).graphicsLayer { scaleX = twinkleScale; scaleY = twinkleScale; alpha = twinkleAlpha }.clickable(indication = null, interactionSource = noRipple) { onSparkle() }, fontSize = 22.sp)
         }
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
     }
@@ -1314,6 +1360,8 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                 var dragId by remember { mutableStateOf<String?>(null) }
                 var dragY by remember { mutableFloatStateOf(0f) }
                 var selMenu by remember { mutableStateOf(false) }
+                var vTick by remember { mutableIntStateOf(0) }
+                var addMenu by remember { mutableStateOf(false) }
                 val rowPx = with(LocalDensity.current) { 68.dp.toPx() }
                 val panelHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.42f).dp.coerceIn(280.dp, 420.dp)
                 Row(Modifier.fillMaxWidth().height(panelHeight), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1325,7 +1373,13 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             if (preview != null) Image(preview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
                         }
                         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                            PanelIcon("plus", "Add layer") { cb.addLayer() }
+                            Box {
+                                PanelIcon("plus", "Add layer") { addMenu = true }
+                                DropdownMenu(addMenu, { addMenu = false }) {
+                                    DropdownMenuItem(text = { Text("Add Layer") }, onClick = { cb.addLayer(); addMenu = false })
+                                    DropdownMenuItem(text = { Text("Add Vector Layer") }, onClick = { cb.vectorLayerAction(-1, 6); addMenu = false; vTick++ })
+                                }
+                            }
                             PanelIcon("duplicate", "Duplicate layer") { cb.duplicateLayer() }
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -1367,7 +1421,6 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             }
                             Box(Modifier.fillMaxWidth().height(1.dp).background(layerDivider))
                             // Vector layers are drawn above every raster layer, so they are listed first.
-                            var vTick by remember { mutableIntStateOf(0) }
                             val vectorItems = remember(vTick, s.thumbnailRevision, s.layers.size, s.openPopover, s.activeTool) { cb.vectorLayers() }
                             val vectorRowColor = Color(0xFFDDE6F5)
                             Row(
@@ -1381,16 +1434,27 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             vectorItems.asReversed().forEach { v ->
                                 val vSelected = v.active && s.activeTool.startsWith("vector") && !s.selectionLayerActive
                                 Row(
-                                    Modifier.fillMaxWidth().height(56.dp).background(if (vSelected) layerSelectedColor else vectorRowColor)
-                                        .clickable { cb.vectorLayerAction(v.index, 0); vTick++ }.padding(start = 8.dp, end = 4.dp),
+                                    Modifier.fillMaxWidth().height(68.dp).background(if (vSelected) layerSelectedColor else layerRowColor)
+                                        .clickable { cb.vectorLayerAction(v.index, 0); vTick++ }.padding(5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Box(Modifier.size(36.dp).clip(RoundedCornerShape(4.dp)).clickable { cb.vectorLayerAction(v.index, 1); vTick++ }, contentAlignment = Alignment.Center) {
-                                        MonoIcon(if (v.visible) "eye" else "eye_off", Modifier.size(24.dp), 1.8.dp, AppUiThemePalette.icon)
+                                    // ibis: a vector layer's thumbnail carries a small shapes badge, so it reads differently from raster layers.
+                                    Box(Modifier.size(width = 48.dp, height = 58.dp).clip(RoundedCornerShape(4.dp)).border(if (vSelected) 2.dp else 1.dp, if (vSelected) theme.colors.accent else Color(0xFF9A9A9A), RoundedCornerShape(4.dp))) {
+                                        Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 8.dp.toPx()) }
+                                        Box(Modifier.align(Alignment.Center).size(34.dp).clip(RoundedCornerShape(17.dp)).clickable { cb.vectorLayerAction(v.index, 1); vTick++ }, contentAlignment = Alignment.Center) {
+                                            MonoIcon(if (v.visible) "eye" else "eye_off", Modifier.size(24.dp), 1.8.dp, AppUiThemePalette.icon)
+                                        }
+                                        Canvas(Modifier.align(Alignment.BottomStart).padding(2.dp).size(18.dp)) {
+                                            drawRoundRect(Color(0xFFFFFFFF), cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()))
+                                            drawCircle(Color(0xFF222222), radius = size.width * .17f, center = androidx.compose.ui.geometry.Offset(size.width * .32f, size.height * .32f))
+                                            val tri = androidx.compose.ui.graphics.Path().apply { moveTo(size.width * .72f, size.height * .45f); lineTo(size.width * .92f, size.height * .85f); lineTo(size.width * .52f, size.height * .85f); close() }
+                                            drawPath(tri, Color(0xFF222222))
+                                            drawRect(Color(0xFF222222), androidx.compose.ui.geometry.Offset(size.width * .12f, size.height * .6f), androidx.compose.ui.geometry.Size(size.width * .3f, size.height * .26f))
+                                        }
                                     }
-                                    Column(Modifier.weight(1f).padding(start = 6.dp)) {
+                                    Column(Modifier.weight(1f).fillMaxHeight().padding(start = 6.dp), verticalArrangement = Arrangement.SpaceBetween) {
                                         Text(v.name, color = layerInk, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                        Text("Vector · ${v.objectCount} object" + (if (v.objectCount == 1) "" else "s") + (if (v.locked) " · locked" else ""), color = layerInk, fontSize = 12.sp, maxLines = 1)
+                                        Text("Vector · ${v.objectCount} shape" + (if (v.objectCount == 1) "" else "s") + (if (v.locked) " · locked" else ""), color = layerInk, fontSize = 12.sp, maxLines = 1)
                                     }
                                     Box(Modifier.size(34.dp).clickable { cb.vectorLayerAction(v.index, 4); vTick++ }, contentAlignment = Alignment.Center) { Text("↑", color = layerInk, fontSize = 18.sp) }
                                     Box(Modifier.size(34.dp).clickable { cb.vectorLayerAction(v.index, 5); vTick++ }, contentAlignment = Alignment.Center) { Text("↓", color = layerInk, fontSize = 18.sp) }
@@ -2106,6 +2170,155 @@ private class AboveAnchorPositionProvider(private val marginPx: Int) : PopupPosi
             }
             3 -> { var y = cell / 2f; while (y < size.height + cell) { drawLine(Color.Black, Offset(0f, y), Offset(size.width, y), cell * 0.5f); y += cell } }
             else -> { var x = cell / 2f; while (x < size.width + cell) { drawLine(Color.Black, Offset(x, 0f), Offset(x, size.height), cell * 0.5f); x += cell } }
+        }
+    }
+}
+
+
+/** ibis-style Lasso bar: [New | Add | Subtract] on the left, Transform / Invert selection / Remove selection on the right. While a selection is being moved it offers Cancel / Apply. */
+@Composable
+private fun LassoBar(s: EditorUiState, cb: EditorShellCallbacks, modifier: Modifier = Modifier) {
+    var tick by remember { mutableIntStateOf(0) }
+    val info = remember(tick, s.hasSelection, s.thumbnailRevision, s.activeTool) { cb.lassoInfo() }
+    val mode = info.getOrElse(0) { 0 }
+    val floating = info.getOrElse(1) { 0 } == 1
+    val hasSel = info.getOrElse(2) { 0 } == 1 || s.hasSelection
+    val ink = Color(0xFF2A2A2A)
+    val pill = Color(0xF2F2F2F2)
+    var inverted by remember { mutableStateOf(false) }
+    if (!hasSel && inverted) inverted = false
+    fun act(a: Int) { cb.lassoAction(a); tick++ }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (floating) {
+            Row(Modifier.clip(RoundedCornerShape(26.dp)).background(pill).border(1.dp, ink, RoundedCornerShape(26.dp)), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.height(48.dp).width(110.dp).clickable { act(7) }, contentAlignment = Alignment.Center) { Text("Cancel", color = ink, fontSize = 15.sp) }
+                Box(Modifier.height(48.dp).width(1.dp).background(ink))
+                Box(Modifier.height(48.dp).width(110.dp).clickable { act(6) }, contentAlignment = Alignment.Center) { Text("Apply", color = ink, fontSize = 15.sp, fontWeight = FontWeight.Bold) }
+            }
+            Text("Drag to move · two fingers to scale / rotate", color = Color.White, fontSize = 11.sp)
+        } else {
+            Row(Modifier.clip(RoundedCornerShape(26.dp)).background(pill).border(1.dp, ink, RoundedCornerShape(26.dp)), verticalAlignment = Alignment.CenterVertically) {
+                for (i in 0..2) {
+                    if (i > 0) Box(Modifier.height(48.dp).width(1.dp).background(ink))
+                    Box(Modifier.height(48.dp).width(58.dp).background(if (mode == i) Color(0xFFCFE0FF) else Color.Transparent).clickable { act(i) }, contentAlignment = Alignment.Center) { LassoGlyph(i, ink) }
+                }
+            }
+            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(48.dp).clip(RoundedCornerShape(24.dp)).background(if (hasSel) pill else Color(0x66F2F2F2)).border(1.dp, ink, RoundedCornerShape(24.dp)).clickable(enabled = hasSel) { act(3) }, contentAlignment = Alignment.Center) { LassoGlyph(3, ink) }
+                Spacer(Modifier.width(8.dp))
+                val blue = Color(0xFF2F7BFF)
+                Box(Modifier.size(48.dp).clip(RoundedCornerShape(24.dp)).background(if (inverted) blue else if (hasSel) pill else Color(0x66F2F2F2)).border(1.dp, ink, RoundedCornerShape(24.dp)).clickable(enabled = hasSel) { inverted = !inverted; act(4) }, contentAlignment = Alignment.Center) { LassoGlyph(6, if (inverted) Color.White else ink) }
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.size(48.dp).clip(RoundedCornerShape(24.dp)).background(if (hasSel) pill else Color(0x66F2F2F2)).border(1.dp, ink, RoundedCornerShape(24.dp)).clickable(enabled = hasSel) { act(5) }, contentAlignment = Alignment.Center) { LassoGlyph(5, ink) }
+            }
+        }
+    }
+}
+
+/** kind: 0 new (solid square), 1 add (two overlapping squares), 2 subtract, 3 move (arrows), 4 cut (scissor X), 5 deselect (dashed square). */
+@Composable
+private fun LassoGlyph(kind: Int, color: Color) {
+    androidx.compose.foundation.Canvas(Modifier.size(28.dp)) {
+        val w = size.width; val h = size.height
+        val st = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.2f * density)
+        val dash = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f * density, pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(6f * density, 4f * density), 0f))
+        fun o(x: Float, y: Float) = androidx.compose.ui.geometry.Offset(x, y)
+        fun sz(a: Float, b: Float) = androidx.compose.ui.geometry.Size(a, b)
+        when (kind) {
+            0 -> drawRect(color, o(w * .2f, h * .2f), sz(w * .6f, h * .6f))
+            1 -> { drawRect(color, o(w * .1f, h * .1f), sz(w * .55f, h * .55f), style = st); drawRect(color, o(w * .35f, h * .35f), sz(w * .55f, h * .55f), style = st) }
+            2 -> { drawRect(color, o(w * .1f, h * .1f), sz(w * .6f, h * .6f), style = st); drawRect(color, o(w * .38f, h * .38f), sz(w * .52f, h * .52f), style = dash) }
+            3 -> {
+                drawLine(color, o(w * .5f, h * .1f), o(w * .5f, h * .9f), strokeWidth = 2.2f * density); drawLine(color, o(w * .1f, h * .5f), o(w * .9f, h * .5f), strokeWidth = 2.2f * density)
+                drawLine(color, o(w * .5f, h * .1f), o(w * .38f, h * .24f), strokeWidth = 2.2f * density); drawLine(color, o(w * .5f, h * .1f), o(w * .62f, h * .24f), strokeWidth = 2.2f * density)
+                drawLine(color, o(w * .5f, h * .9f), o(w * .38f, h * .76f), strokeWidth = 2.2f * density); drawLine(color, o(w * .5f, h * .9f), o(w * .62f, h * .76f), strokeWidth = 2.2f * density)
+                drawLine(color, o(w * .1f, h * .5f), o(w * .24f, h * .38f), strokeWidth = 2.2f * density); drawLine(color, o(w * .1f, h * .5f), o(w * .24f, h * .62f), strokeWidth = 2.2f * density)
+                drawLine(color, o(w * .9f, h * .5f), o(w * .76f, h * .38f), strokeWidth = 2.2f * density); drawLine(color, o(w * .9f, h * .5f), o(w * .76f, h * .62f), strokeWidth = 2.2f * density)
+            }
+            4 -> { drawLine(color, o(w * .2f, h * .15f), o(w * .8f, h * .85f), strokeWidth = 2.4f * density); drawLine(color, o(w * .8f, h * .15f), o(w * .2f, h * .85f), strokeWidth = 2.4f * density) }
+            6 -> { drawRect(color, o(w * .12f, h * .12f), sz(w * .76f, h * .76f), style = st); drawRect(color, o(w * .12f, h * .12f), sz(w * .38f, h * .76f)) }
+            else -> { drawRect(color, o(w * .12f, h * .12f), sz(w * .76f, h * .76f), style = dash); drawLine(color, o(w * .12f, h * .88f), o(w * .88f, h * .12f), strokeWidth = 2.2f * density) }
+        }
+    }
+}
+
+
+/** ibis-style Eyedropper bar: "Reference" + [Current Layer | Canvas], plus a small settings button for the advanced options. */
+@Composable
+private fun EyedropperBar(cb: EditorShellCallbacks, modifier: Modifier = Modifier) {
+    var tick by remember { mutableIntStateOf(0) }
+    val mode = remember(tick) { cb.eyedropperMode() }
+    val ink = Color(0xFF2A2A2A)
+    Row(
+        modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(Color(0xE63A3A3A)).padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("Reference", color = Color.White, fontSize = 17.sp, maxLines = 1)
+        Spacer(Modifier.width(12.dp))
+        Row(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(22.dp)).background(Color(0xFF4A4A4A)).border(1.dp, Color.White, RoundedCornerShape(22.dp))) {
+            listOf("Current Layer", "Canvas").forEachIndexed { i, label ->
+                Box(
+                    Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(22.dp)).background(if (mode == i) Color.White else Color.Transparent).clickable { cb.eyedropperBar(i); tick++ },
+                    contentAlignment = Alignment.Center
+                ) { Text(label, color = if (mode == i) ink else Color.White, fontSize = 15.sp, maxLines = 1) }
+            }
+        }
+        Box(Modifier.size(44.dp).clickable { cb.eyedropperBar(2) }, contentAlignment = Alignment.Center) { Text("⋯", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold) }
+    }
+}
+
+
+/** ibis-style "Shape Attributes Style" panel for the selected vector shapes: Style / Order / Delete tabs. Hidden when nothing is selected. */
+@Composable
+private fun VectorShapeAttributes(s: EditorUiState, cb: EditorShellCallbacks, modifier: Modifier = Modifier) {
+    var info by remember { mutableStateOf(listOf(0, 0, 0, 0, 0)) }
+    LaunchedEffect(s.activeTool) {
+        while (true) { info = cb.vectorSelectionInfo(); kotlinx.coroutines.delay(250) }
+    }
+    if (info[0] <= 0) return
+    var tab by remember { mutableIntStateOf(0) }
+    var width by remember(info[0]) { mutableFloatStateOf(info[1] / 10f) }
+    val panel = Color(0xE6595959)
+    Column(modifier.clip(RoundedCornerShape(14.dp)).background(panel)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Shape Attributes Style" + if (info[0] > 1) " (${info[0]})" else "", color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
+            Box(Modifier.size(36.dp).clickable { cb.vectorAttrAction(7, 0) }, contentAlignment = Alignment.Center) { Text("✓", color = Color(0xFF4CD964), fontSize = 24.sp, fontWeight = FontWeight.Bold) }
+        }
+        when (tab) {
+            0 -> Column(Modifier.padding(horizontal = 12.dp).padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Line Color", color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Box(Modifier.size(44.dp).border(1.dp, Color.White).background(Color(info[2])).clickable { cb.vectorAttrAction(1, 0) })
+                    Text("tap = current colour", color = Color(0xFFD0D0D0), fontSize = 11.sp, modifier = Modifier.padding(start = 8.dp))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Line Thickness", color = Color.White, fontSize = 15.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text(String.format(java.util.Locale.US, "%.1fpx", width), color = Color.White, fontSize = 13.sp)
+                }
+                Slider(value = width.coerceIn(0.5f, 128f), onValueChange = { width = it; cb.vectorAttrAction(0, (it * 10).toInt()) }, valueRange = 0.5f..128f)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Fill Color", color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Box(Modifier.size(44.dp).border(1.dp, Color.White).background(if (info[4] == 1) Color(info[3]) else Color(0xFFBDBDBD)).clickable { cb.vectorAttrAction(2, 0) }, contentAlignment = Alignment.Center) {
+                        if (info[4] != 1) Text("none", color = Color(0xFF333333), fontSize = 11.sp)
+                    }
+                    if (info[4] == 1) Text("✕", color = Color.White, fontSize = 20.sp, modifier = Modifier.padding(start = 10.dp).clickable { cb.vectorAttrAction(3, 0) })
+                }
+            }
+            1 -> Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF3A3A3A)).clickable { cb.vectorAttrAction(4, 0) }, contentAlignment = Alignment.Center) { Text("Bring to Front", color = Color.White, fontSize = 14.sp) }
+                Box(Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF3A3A3A)).clickable { cb.vectorAttrAction(5, 0) }, contentAlignment = Alignment.Center) { Text("Send to Back", color = Color.White, fontSize = 14.sp) }
+            }
+            else -> Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 10.dp)) {
+                Box(Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF8A2B2B)).clickable { cb.vectorAttrAction(6, 0) }, contentAlignment = Alignment.Center) { Text("Delete Shapes", color = Color.White, fontSize = 15.sp) }
+            }
+        }
+        Row(Modifier.fillMaxWidth().background(Color(0x33000000)).padding(vertical = 6.dp)) {
+            listOf("Style", "Order", "Delete").forEachIndexed { i, label ->
+                Box(Modifier.weight(1f).height(36.dp).clickable { tab = i }, contentAlignment = Alignment.Center) {
+                    Text(label, color = if (tab == i) Color(0xFF5AB0FF) else Color.White, fontSize = 14.sp, fontWeight = if (tab == i) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
         }
     }
 }
