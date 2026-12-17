@@ -237,7 +237,24 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Editor -> gallery: the editor eases out while the gallery zooms back in. */
+    private var closingToPaper = false
     override fun finish() {
+        val r = intent?.getIntArrayExtra(GalleryStore.EXTRA_ORIGIN_RECT)
+        val root = window?.decorView
+        if (r != null && r.size == 4 && root != null && root.width > 0 && root.height > 0 && !isFinishing) {
+            if (closingToPaper) return
+            closingToPaper = true
+            // The editor shrinks into the paper it was opened from, then the gallery takes over.
+            root.pivotX = 0f; root.pivotY = 0f
+            root.animate().scaleX((r[2] - r[0]).toFloat() / root.width).scaleY((r[3] - r[1]).toFloat() / root.height)
+                .translationX(r[0].toFloat()).translationY(r[1].toFloat()).alpha(0.15f).setDuration(260)
+                .setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                .withEndAction { finishNow() }.start()
+            return
+        }
+        finishNow()
+    }
+    private fun finishNow() {
         super.finish()
         if (android.os.Build.VERSION.SDK_INT >= 34) overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.gallery_enter, R.anim.editor_exit)
         else @Suppress("DEPRECATION") overridePendingTransition(R.anim.gallery_enter, R.anim.editor_exit)
@@ -843,6 +860,7 @@ class MainActivity : ComponentActivity() {
                 refreshComposeLayers()
             },
             saveLayerTransparentPng = { saveActiveLayerAsTransparentPng() },
+            selectionThumbnail = { canvas.selectionThumbnail(64) },
             layerThumbnail = { id -> canvasEditorBridge.layerIndex(id).takeIf { it >= 0 }?.let { canvas.layerThumbnail(it, 64) } },
             expandSelection = { px -> if (px != 0) canvas.adjustSelectionBounds(px); syncSelectionState(); composeSelectionPanel?.refresh() },
             featherSelection = { radius -> canvas.featherSelection(radius); syncSelectionState(); composeSelectionPanel?.refresh() },
@@ -865,8 +883,8 @@ class MainActivity : ComponentActivity() {
             vectorAttrAction = { kind, value ->
                 when (kind) {
                     0 -> canvas.updateSelectedVectorStyle(width = value / 10f)
-                    1 -> canvas.updateSelectedVectorStyle(color = canvas.brushColor)
-                    2 -> canvas.setSelectedVectorFill(canvas.brushColor)
+                    1 -> showVectorColorDialog(fill = false)
+                    2 -> showVectorColorDialog(fill = true)
                     3 -> canvas.setSelectedVectorFill(null)
                     4 -> canvas.moveSelectedVectorToFront()
                     5 -> canvas.moveSelectedVectorToBack()
@@ -3045,6 +3063,7 @@ class MainActivity : ComponentActivity() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(8), dp(14), dp(8)) }
         box.addView(TextView(this).apply { text = "VECTOR SELECT"; textSize = 12f; setTextColor(Color.DKGRAY); setPadding(0, dp(4), 0, dp(6)) })
         fun action(label: String, run: () -> Unit) { box.addView(Button(this).apply { text = label; isAllCaps = false; setOnClickListener { run(); canvas.invalidate() } }) }
+        action(if (canvas.vectorLassoSelect) "Select mode: Lasso" else "Select mode: Rectangle") { canvas.vectorLassoSelect = !canvas.vectorLassoSelect; info(if (canvas.vectorLassoSelect) "Lasso: drag around the shapes to select." else "Rectangle: drag a box over the shapes to select.") }
         action(if (canvas.vectorMultiSelect) "Multi-select: ON" else "Multi-select: OFF") { canvas.vectorMultiSelect = !canvas.vectorMultiSelect; info(if (canvas.vectorMultiSelect) "Multi-select enabled. Tap strokes to add or remove them." else "Multi-select disabled.") }
         action(if (canvas.vectorVertexEdit) "Vertex Edit: ON" else "Vertex Edit: OFF") { canvas.vectorVertexEdit = !canvas.vectorVertexEdit; info(if (canvas.vectorVertexEdit) "Vertex editing enabled. Select a path and drag its nodes." else "Vertex editing disabled. Drag selected strokes to move them.") }
         action("Select All Vector Objects") { canvas.selectAllVectorObjects(); info("All visible vector objects selected.") }
@@ -5546,6 +5565,23 @@ class MainActivity : ComponentActivity() {
         val swatchArray = JSONArray(prefs.getString("swatches", "[]") ?: "[]")
         val swatches = (0 until swatchArray.length()).mapNotNull { runCatching { swatchArray.getInt(it) }.getOrNull() }.distinct().takeLast(ColorLibraryEngine.MAX_SWATCHES)
         canvas.projectColorLibraryJson = ColorLibraryEngine.encode(palettes, swatches)
+    }
+
+    /** Shape Attributes: tapping the Line / Fill swatch opens a colour wheel and applies the pick to the selected vector shape(s). */
+    private fun showVectorColorDialog(fill: Boolean) {
+        val info = canvas.vectorSelectionInfo()
+        if (info[0] <= 0) return
+        val start = (if (fill) (if (info[4] == 1) info[3] else canvas.brushColor) else info[2]) or 0xFF000000.toInt()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(8), dp(14), dp(8)) }
+        val preview = View(this).apply { setBackgroundColor(start) }
+        box.addView(preview, LinearLayout.LayoutParams(-1, dp(36)))
+        val wheel = ColorWheelView(this, start) { color -> preview.setBackgroundColor(color or 0xFF000000.toInt()) }
+        box.addView(wheel, LinearLayout.LayoutParams(-1, dp(250)))
+        buildIbisAlertDialog().setTitle(if (fill) "Fill Color" else "Line Color").setView(box)
+            .setNegativeButton("Cancel", null).setPositiveButton("OK") { _, _ ->
+                val picked = wheel.selectedColor or 0xFF000000.toInt()
+                if (fill) canvas.setSelectedVectorFill(picked) else canvas.updateSelectedVectorStyle(color = picked)
+            }.show()
     }
 
     private fun showBrushColorDialog() {

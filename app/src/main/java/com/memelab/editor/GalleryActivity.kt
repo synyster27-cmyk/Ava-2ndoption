@@ -180,7 +180,11 @@ class GalleryActivity : Activity() {
 
     // ── grid ─────────────────────────────────────────────────────────────────────
 
+    /** Thumbnail frame of every visible artwork, used to launch the editor from the tapped paper. */
+    private val tileHolders = HashMap<String, View>()
+
     private fun rebuildGrid() {
+        tileHolders.clear()
         gridHost.removeAllViews()
         val cellW = resources.displayMetrics.widthPixels / 2
         val boxW = cellW - dp(36)
@@ -205,6 +209,7 @@ class GalleryActivity : Activity() {
             setPadding(0, dp(8), 0, dp(6))
         }
         val holder = FrameLayout(this)
+        tileHolders[e.id] = holder
         val image = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_XY
             background = GradientDrawable().apply {
@@ -298,9 +303,22 @@ class GalleryActivity : Activity() {
         android.app.ActivityOptions.makeCustomAnimation(this, R.anim.editor_enter, R.anim.gallery_exit).toBundle()
 
     private fun edit(e: GalleryStore.Entry) {
-        startActivity(Intent(this, MainActivity::class.java)
+        val intent = Intent(this, MainActivity::class.java)
             .putExtra(GalleryStore.EXTRA_ID, e.id)
-            .putExtra(GalleryStore.EXTRA_MODE, GalleryStore.MODE_EDIT), editorTransition())
+            .putExtra(GalleryStore.EXTRA_MODE, GalleryStore.MODE_EDIT)
+        val paper = tileHolders[e.id]
+        if (paper == null || paper.width <= 0 || !paper.isAttachedToWindow) { startActivity(intent, editorTransition()); return }
+        // The paper lifts off the page, then the editor zooms out of it to full screen and settles in.
+        paper.bringToFront()
+        val at = IntArray(2); paper.getLocationOnScreen(at)
+        intent.putExtra(GalleryStore.EXTRA_ORIGIN_RECT, intArrayOf(at[0], at[1], at[0] + paper.width, at[1] + paper.height))
+        paper.animate().scaleX(1.07f).scaleY(1.07f).translationY(-dp(6).toFloat()).setDuration(150)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                val options = android.app.ActivityOptions.makeScaleUpAnimation(paper, 0, 0, paper.width, paper.height).toBundle()
+                startActivity(intent, options)
+                paper.postDelayed({ paper.scaleX = 1f; paper.scaleY = 1f; paper.translationY = 0f }, 600)
+            }.start()
     }
 
     /** Custom artwork action sheet; avoids the stock Android list-dialog appearance. */

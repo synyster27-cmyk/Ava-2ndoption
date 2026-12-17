@@ -167,7 +167,8 @@ class IbisFilterPanel(
         overlayFrame.addView(outer, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
             leftMargin = dp(24); rightMargin = 0; bottomMargin = dp(10)
         })
-        overlayFrame.addView(busy, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.TOP or Gravity.END).apply { topMargin = dp(6); rightMargin = dp(6) })
+        // Centred over the photo (not in the corner) so it is obvious the filter is working.
+        overlayFrame.addView(busy, FrameLayout.LayoutParams(dp(110), dp(110), Gravity.CENTER))
         overlay = outer
 
         // ✕ above the thumbnail strip, bottom-right (like ibis). Cancels the filter and returns to the editor.

@@ -52,7 +52,7 @@ class CanvasEditorBridge(
         val oldSelection = canvas.onSelectionStateChanged
         canvas.onSelectionStateChanged = {
             oldSelection?.invoke()
-            stateHolder.update { it.copy(hasSelection = canvas.hasActiveSelection()) }
+            stateHolder.update { it.copy(hasSelection = canvas.hasActiveSelection(), thumbnailRevision = it.thumbnailRevision + 1L) }
             onEvent?.invoke(CanvasEditorEvent.SelectionChanged(canvas.hasActiveSelection()))
         }
         publishDocument()

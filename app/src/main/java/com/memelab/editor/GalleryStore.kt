@@ -226,6 +226,8 @@ class GalleryStore(context: Context) {
         /** One store per process: the @Synchronized locks only protect callers that share the instance. */
         fun shared(context: Context): GalleryStore = instance ?: synchronized(this) { instance ?: GalleryStore(context.applicationContext).also { instance = it } }
         const val EXTRA_ID = "gallery_project_id"
+        /** Screen rectangle [left, top, right, bottom] of the thumbnail the editor was opened from; used for the shrink-back animation. */
+        const val EXTRA_ORIGIN_RECT = "gallery_origin_rect"
         const val EXTRA_MODE = "gallery_project_mode"
         const val MODE_NEW = "new"
         const val MODE_EDIT = "edit"

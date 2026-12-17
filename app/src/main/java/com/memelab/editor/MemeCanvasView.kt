@@ -460,6 +460,8 @@ class MemeCanvasView(context: Context) : View(context) {
     val vectorDocument: VectorDocument = VectorDocument()
     val selectedVectorIds: LinkedHashSet<String> = linkedSetOf()
     var vectorMultiSelect: Boolean = false
+    /** Vector Select drag mode: false = Rectangle, true = Lasso (like ibis Paint X 14.0). */
+    var vectorLassoSelect: Boolean = false
     var vectorVertexEdit: Boolean = false
     /** ibisPaint-like vector handle behavior: SMOOTH, NORMAL, or ANGULAR. */
     var vectorHandleMode: String = "SMOOTH"
@@ -2158,13 +2160,23 @@ class MemeCanvasView(context: Context) : View(context) {
         val sc = canvasScale().coerceAtLeast(0.01f)
         val dash = 6f / sc
         selectionMarchingPaint.strokeWidth = 1.5f / sc
-        val phase = ((android.os.SystemClock.uptimeMillis() / 70L) % 12L).toFloat() / sc
+        // Continuous flow (about 24 screen px per second) instead of 12 jumping steps, so the dashes glide like ibis.
+        val phase = ((android.os.SystemClock.uptimeMillis() % 100_000L) * 0.024f % 12f) / sc
         selectionMarchingPaint.pathEffect = null
         selectionMarchingPaint.color = Color.WHITE; canvas.drawPath(path, selectionMarchingPaint)
         selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(dash, dash), phase)
         selectionMarchingPaint.color = Color.BLACK; canvas.drawPath(path, selectionMarchingPaint)
         selectionMarchingPaint.pathEffect = null
-        if (!isPressed && !brushStrokeInProgress) postInvalidateDelayed(90)
+        if (!isPressed && !brushStrokeInProgress) {
+            // ~30 fps, and only the selection's screen box is redrawn (the full canvas when the selection is being moved).
+            if (liftedLayer != null) postInvalidateDelayed(33)
+            else {
+                val rb = RectF(); path.computeBounds(rb, true)
+                val corners = listOf(documentToScreen(rb.left, rb.top), documentToScreen(rb.right, rb.top), documentToScreen(rb.right, rb.bottom), documentToScreen(rb.left, rb.bottom))
+                val pad = 6
+                postInvalidateDelayed(33, corners.minOf { it.x }.toInt() - pad, corners.minOf { it.y }.toInt() - pad, corners.maxOf { it.x }.toInt() + pad, corners.maxOf { it.y }.toInt() + pad)
+            }
+        }
     }
 
     /** Copies selected pixels and their coverage mask without changing the artwork. */
@@ -2754,7 +2766,8 @@ class MemeCanvasView(context: Context) : View(context) {
             bakeLayerTransform(lifted)
             if (!src.bitmap.isRecycled && !lifted.bitmap.isRecycled) Canvas(src.bitmap).drawBitmap(lifted.bitmap, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
             dropLiftedLayer()
-            if (liftWarped) clearSelectionLayer() else moveSelectionMask(liftMove)
+            // Fix: after ✓ the selection is released, so the ants stop and drawing is no longer clipped to the old area.
+            clearSelectionLayer()
         } else {
             val backup = liftSourceBackup
             if (backup != null && !backup.isRecycled && !src.bitmap.isRecycled) {
@@ -3080,20 +3093,34 @@ class MemeCanvasView(context: Context) : View(context) {
         } }
         invalidate()
     }
+    /** True when any point along the shape's line (sampled every ~2 px) lies inside [region]. */
+    private fun vectorShapeTouchesRegion(obj: VectorObject, region: Region): Boolean {
+        val measure = PathMeasure(obj.toPath(), false)
+        val pos = FloatArray(2)
+        do {
+            val len = measure.length
+            var d = 0f
+            while (d <= len) {
+                measure.getPosTan(d, pos, null)
+                if (region.contains(pos[0].toInt(), pos[1].toInt())) return true
+                d += 2f
+            }
+            if (len >= 0f && measure.getPosTan(len, pos, null) && region.contains(pos[0].toInt(), pos[1].toInt())) return true
+        } while (measure.nextContour())
+        return false
+    }
     private fun finishVectorMarquee() {
         vectorMarqueeActive = false
         val pts = vectorMarqueePts; if (pts.size < 2) { invalidate(); return }
         val first = pts.first(); val last = pts.last()
         if (kotlin.math.hypot(last.x - first.x, last.y - first.y) < 3f / canvasScale() && pts.size < 6) { pts.clear(); invalidate(); return }
         val candidates = vectorDocument.layers.filter { it.visible }.flatMap { it.objects }.filter { it.visible }
-        if (!vectorMultiSelect) {
-            val r = RectF(minOf(first.x, last.x), minOf(first.y, last.y), maxOf(first.x, last.x), maxOf(first.y, last.y))
-            candidates.filter { RectF.intersects(r, it.bounds()) }.forEach { selectedVectorIds.add(it.id) }
-        } else {
-            val path = Path(); path.moveTo(pts[0].x, pts[0].y); for (i in 1 until pts.size) path.lineTo(pts[i].x, pts[i].y); path.close()
-            val region = Region(); region.setPath(path, Region(-100000, -100000, 100000, 100000))
-            candidates.filter { val b = it.bounds(); region.contains(b.centerX().toInt(), b.centerY().toInt()) }.forEach { selectedVectorIds.add(it.id) }
-        }
+        // ibis 14.0: Rectangle or Lasso picks only the shapes whose actual line crosses the dragged area (not their bounding boxes).
+        val area = Path()
+        if (!vectorLassoSelect) area.addRect(minOf(first.x, last.x), minOf(first.y, last.y), maxOf(first.x, last.x), maxOf(first.y, last.y), Path.Direction.CW)
+        else { area.moveTo(pts[0].x, pts[0].y); for (i in 1 until pts.size) area.lineTo(pts[i].x, pts[i].y); area.close() }
+        val region = Region(); region.setPath(area, Region(-100000, -100000, 100000, 100000))
+        candidates.filter { vectorShapeTouchesRegion(it, region) }.forEach { selectedVectorIds.add(it.id) }
         pts.clear(); invalidate()
     }
     private fun drawVectorFrameAndMarquee(canvas: Canvas) {
@@ -3103,7 +3130,7 @@ class MemeCanvasView(context: Context) : View(context) {
             val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = blue; style = Paint.Style.STROKE; strokeWidth = 1.6f * d; pathEffect = DashPathEffect(floatArrayOf(8f * d, 5f * d), 0f) }
             val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(40, 25, 130, 235); style = Paint.Style.FILL }
             val pts = vectorMarqueePts
-            if (!vectorMultiSelect) {
+            if (!vectorLassoSelect) {
                 val r = RectF(minOf(pts.first().x, pts.last().x), minOf(pts.first().y, pts.last().y), maxOf(pts.first().x, pts.last().x), maxOf(pts.first().y, pts.last().y))
                 canvas.drawRect(r, fill); canvas.drawRect(r, line)
             } else {
@@ -3146,9 +3173,13 @@ class MemeCanvasView(context: Context) : View(context) {
                 val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.rgb(255,190,70); style=Paint.Style.FILL }
                 obj.commands.forEachIndexed { index, command ->
                     val anchor = when(command) { is VectorCommand.Move -> PointF(command.x,command.y); is VectorCommand.Line -> PointF(command.x,command.y); is VectorCommand.Quad -> PointF(command.x,command.y); is VectorCommand.Cubic -> PointF(command.x,command.y); VectorCommand.Close -> null }
+                    // Like ibis: handles are shown only for the tapped node (and the curve ends touching it).
                     when(command) {
-                        is VectorCommand.Quad -> { canvas.drawLine(command.cx,command.cy,command.x,command.y,handleLine); canvas.drawCircle(command.cx,command.cy,7f*u,handleFill); canvas.drawCircle(command.cx,command.cy,7f*u,nodePaint.apply { style = Paint.Style.STROKE; strokeWidth = 1.5f*u }) }
-                        is VectorCommand.Cubic -> { vectorEndPoint(obj.commands.getOrNull(index - 1))?.let { canvas.drawLine(command.c1x,command.c1y,it.x,it.y,handleLine) }; canvas.drawLine(command.c2x,command.c2y,command.x,command.y,handleLine); canvas.drawCircle(command.c1x,command.c1y,7f*u,handleFill); canvas.drawCircle(command.c2x,command.c2y,7f*u,handleFill) }
+                        is VectorCommand.Quad -> if (vectorHandleVisible(index, 1)) { canvas.drawLine(command.cx,command.cy,command.x,command.y,handleLine); canvas.drawCircle(command.cx,command.cy,7f*u,handleFill); canvas.drawCircle(command.cx,command.cy,7f*u,nodePaint.apply { style = Paint.Style.STROKE; strokeWidth = 1.5f*u }) }
+                        is VectorCommand.Cubic -> {
+                            if (vectorHandleVisible(index, 2)) { vectorEndPoint(obj.commands.getOrNull(index - 1))?.let { canvas.drawLine(command.c1x,command.c1y,it.x,it.y,handleLine) }; canvas.drawCircle(command.c1x,command.c1y,7f*u,handleFill) }
+                            if (vectorHandleVisible(index, 3)) { canvas.drawLine(command.c2x,command.c2y,command.x,command.y,handleLine); canvas.drawCircle(command.c2x,command.c2y,7f*u,handleFill) }
+                        }
                         else -> Unit
                     }
                 }
@@ -3210,6 +3241,11 @@ class MemeCanvasView(context: Context) : View(context) {
         return best.takeIf { it >= 0 }
     }
 
+    /** Handle kinds: 1 = quad control, 2 = cubic c1 (belongs to the previous node), 3 = cubic c2 (belongs to this node). */
+    private fun vectorHandleVisible(index: Int, kind: Int): Boolean {
+        val sel = selectedVectorNodeIndex ?: return false
+        return when (kind) { 1 -> sel == index || sel == index - 1; 2 -> sel == index - 1; else -> sel == index }
+    }
     private fun nearestVectorHandle(obj: VectorObject, x: Float, y: Float): Triple<Int,Int,Float>? {
         var best: Triple<Int,Int,Float>? = null
         val reach = 20f * resources.displayMetrics.density / canvasScale()
@@ -3219,7 +3255,7 @@ class MemeCanvasView(context: Context) : View(context) {
                 is VectorCommand.Cubic -> listOf(2 to PointF(command.c1x,command.c1y), 3 to PointF(command.c2x,command.c2y))
                 else -> emptyList()
             }
-            handles.forEach { (kind,p) -> val d=kotlin.math.hypot(p.x-x,p.y-y); if(d < (best?.third ?: reach)) best=Triple(index,kind,d) }
+            handles.forEach { (kind,p) -> if (!vectorHandleVisible(index, kind)) return@forEach; val d=kotlin.math.hypot(p.x-x,p.y-y); if(d < (best?.third ?: reach)) best=Triple(index,kind,d) }
         }
         return best?.takeIf { it.third <= reach }
     }
@@ -5646,7 +5682,8 @@ class MemeCanvasView(context: Context) : View(context) {
         // cleared: invalidateBrushTiles() returns early for an empty list, which left stale tiles
         // on screen so strokes on reopened (layer-tree) projects never appeared.
         // Ruler copies (stage 21) can land outside the finger path, so they drop the whole cache.
-        if (rulerCopiesApplied || brushStrokePoints.isEmpty()) invalidateAllCanvasTiles()
+        // With a selection the live preview was unclipped but the committed stroke is clipped, so redraw every tile to drop preview leftovers outside it.
+        if (rulerCopiesApplied || brushStrokePoints.isEmpty() || (selectionRestriction && hasSelection)) invalidateAllCanvasTiles()
         else invalidateBrushTiles(brushStrokePoints, activeBrushSize, bitmap.width, bitmap.height)
         brushStrokePoints.clear(); brushStrokePressures.clear(); brushStrokeSpeeds.clear()
         // A pixel-history backup can be unavailable under memory pressure. In that case
@@ -7336,6 +7373,18 @@ class MemeCanvasView(context: Context) : View(context) {
         } catch (error: Throwable) { AvaDiagnostics.record("MemeCanvasView", "Canvas snapshot operation failed", error); null }
     }
 
+    /** Light-blue preview of the current selection for the Selection Layer row (null when nothing is selected). */
+    fun selectionThumbnail(size: Int = 96): Bitmap? {
+        if (!hasSelection) return null
+        val mask = selectionMask?.takeUnless { it.isRecycled } ?: return null
+        val dw = documentWidth.coerceAtLeast(1).toFloat(); val dh = documentHeight.coerceAtLeast(1).toFloat()
+        val thumb = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val s = minOf(size / dw, size / dh)
+        val left = (size - dw * s) / 2f; val top = (size - dh * s) / 2f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { color = Color.argb(215, 100, 100, 255) } // an ALPHA_8 mask is painted with the paint colour
+        Canvas(thumb).drawBitmap(mask, null, RectF(left, top, left + dw * s, top + dh * s), paint)
+        return thumb
+    }
     fun layerThumbnail(index: Int, size: Int = 96): Bitmap? {
         val element = layers.getOrNull(index) ?: return null
         val source = when (element) { is PaintLayer -> element.bitmap; is ImageLayer -> element.bitmap }

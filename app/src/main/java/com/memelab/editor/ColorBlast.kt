@@ -15,7 +15,9 @@ object ColorBlast {
 
     /** Small looping animation for busy indicators (replaces a spinner). */
     fun busyView(ctx: Context): LottieAnimationView = LottieAnimationView(ctx).apply {
-        setAnimation(R.raw.color_blast)
+        // A dotLottie file dropped in app/src/main/assets/busy.lottie replaces the built-in animation (Lottie 6.x reads .lottie from assets).
+        val custom = runCatching { ctx.assets.list("")?.contains("busy.lottie") == true }.getOrDefault(false)
+        if (custom) setAnimation("busy.lottie") else setAnimation(R.raw.color_blast)
         repeatCount = LottieDrawable.INFINITE
         scaleType = ImageView.ScaleType.FIT_CENTER
         speed = 1.3f

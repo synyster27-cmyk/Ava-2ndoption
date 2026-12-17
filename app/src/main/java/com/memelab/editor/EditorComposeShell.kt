@@ -26,6 +26,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
@@ -256,6 +257,7 @@ data class EditorShellCallbacks(
     val rasterizeLayer: () -> Unit = {},
     val saveLayerTransparentPng: () -> Unit = {},
     val layerThumbnail: (String) -> android.graphics.Bitmap? = { null },
+    val selectionThumbnail: () -> android.graphics.Bitmap? = { null },
     val expandSelection: (Int) -> Unit = {},
     val featherSelection: (Int) -> Unit = {},
     val createSelectionBorder: (Int) -> Unit = {},
@@ -763,23 +765,36 @@ private fun AlbarrHeader(onSparkle: () -> Unit, onBadge: () -> Unit) {
                     .clickable(indication = null, interactionSource = noRipple) { onBadge() }.padding(horizontal = 7.dp, vertical = 1.dp),
                 color = Color(0xFF2A1733), fontSize = 11.sp, fontWeight = FontWeight.Bold
             )
-            // Idle twinkle: the sparkle gently pulses and fades, like a blinking star.
+            // Idle twinkle: three four-point stars swap sizes in turn - the big one shrinks while a small one grows - and drift in rotation.
             val twinkle = androidx.compose.animation.core.rememberInfiniteTransition(label = "sparkle")
-            val twinkleScale by twinkle.animateFloat(
-                initialValue = 0.80f, targetValue = 1.18f,
+            val phase by twinkle.animateFloat(
+                initialValue = 0f, targetValue = 1f,
                 animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-                    androidx.compose.animation.core.tween(900, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-                    androidx.compose.animation.core.RepeatMode.Reverse
-                ), label = "sparkleScale"
+                    androidx.compose.animation.core.tween(2600, easing = androidx.compose.animation.core.LinearEasing),
+                    androidx.compose.animation.core.RepeatMode.Restart
+                ), label = "sparklePhase"
             )
-            val twinkleAlpha by twinkle.animateFloat(
-                initialValue = 0.45f, targetValue = 1f,
-                animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-                    androidx.compose.animation.core.tween(900, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-                    androidx.compose.animation.core.RepeatMode.Reverse
-                ), label = "sparkleAlpha"
-            )
-            Text("✨", Modifier.padding(start = 10.dp).graphicsLayer { scaleX = twinkleScale; scaleY = twinkleScale; alpha = twinkleAlpha }.clickable(indication = null, interactionSource = noRipple) { onSparkle() }, fontSize = 22.sp)
+            Canvas(Modifier.padding(start = 10.dp).size(36.dp).clickable(indication = null, interactionSource = noRipple) { onSparkle() }) {
+                // (centre x, centre y, max radius, phase offset) in dp inside a 36 x 36 box; the offsets keep the sizes out of step.
+                val stars = listOf(floatArrayOf(13f, 22f, 12f, 0f), floatArrayOf(28f, 9f, 8f, 0.5f), floatArrayOf(29f, 28f, 6f, 0.25f))
+                stars.forEach { st ->
+                    val wave = 0.5f + 0.5f * kotlin.math.sin(2.0 * Math.PI * (phase + st[3])).toFloat()   // 0..1
+                    val r = st[2].dp.toPx() * (0.25f + 0.75f * wave)
+                    val cx = st[0].dp.toPx(); val cy = st[1].dp.toPx()
+                    val path = Path().apply {
+                        moveTo(cx, cy - r)
+                        quadraticBezierTo(cx, cy, cx + r, cy)
+                        quadraticBezierTo(cx, cy, cx, cy + r)
+                        quadraticBezierTo(cx, cy, cx - r, cy)
+                        quadraticBezierTo(cx, cy, cx, cy - r)
+                        close()
+                    }
+                    rotate(degrees = 25f * (wave - 0.5f), pivot = androidx.compose.ui.geometry.Offset(cx, cy)) {
+                        drawPath(path, Color(0xFFFFE28A).copy(alpha = 0.35f + 0.65f * wave))
+                        drawCircle(Color.White.copy(alpha = 0.9f * wave), radius = r * 0.12f, center = androidx.compose.ui.geometry.Offset(cx, cy))
+                    }
+                }
+            }
         }
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
     }
@@ -1420,6 +1435,9 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                 ) {
                                     Box(Modifier.size(width = 48.dp, height = 58.dp).clip(RoundedCornerShape(4.dp)).border(if (s.selectionLayerActive) 2.dp else 1.dp, if (s.selectionLayerActive) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF999999), RoundedCornerShape(4.dp))) {
                                         Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFFADFE8), Color.White, 8.dp.toPx()) }
+                                        // Shows the lasso/selection area in blue so the active selection is visible at a glance.
+                                        val selThumb = remember(s.hasSelection, s.thumbnailRevision) { if (s.hasSelection) cb.selectionThumbnail()?.asImageBitmap() else null }
+                                        if (selThumb != null) Image(selThumb, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
                                     }
                                     // ibis: title, dotted-rectangle icon, then the status text at the right
                                     Column(Modifier.weight(1f).fillMaxHeight().padding(start = 6.dp), verticalArrangement = Arrangement.SpaceBetween) {
