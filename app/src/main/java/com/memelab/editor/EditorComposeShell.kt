@@ -541,7 +541,7 @@ private fun AvaEditorShellContent(viewModel: EditorViewModel, callbacks: EditorS
             Surface(
                 Modifier.align(if (pop == EditorPopover.BACK_MENU) Alignment.BottomEnd else if (pop == EditorPopover.VIEW) Alignment.TopStart else if (isBottom) Alignment.BottomCenter else Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.systemBars)
-                    .padding(horizontal = if (brushProperties) 10.dp else 8.dp, vertical = if (isBottom) bottomDockOffset else 52.dp + headerOffset)
+                    .padding(horizontal = if (brushProperties) 10.dp else if (pop == EditorPopover.LAYERS) 4.dp else 8.dp, vertical = if (isBottom) bottomDockOffset else 52.dp + headerOffset)
                     .widthIn(max = if (pop == EditorPopover.BACK_MENU) 236.dp else if (pop == EditorPopover.LAYERS) 560.dp else if (brushProperties || ibisSelectionPanel) 560.dp else 420.dp)
                     .then(if (pop == EditorPopover.BACK_MENU) Modifier.width(236.dp) else if (pop == EditorPopover.VIEW) Modifier.width(290.dp) else if (ibisSelectionPanel) Modifier.width(280.dp) else Modifier.fillMaxWidth()),
                 color = when {
@@ -1326,13 +1326,13 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
     val brushPanelH = (screenH * 0.72f).coerceAtMost(screenH - 200f).coerceIn(380f, 640f).dp
     Column(
         if (ibisBrushPanel) Modifier.padding(6.dp).fillMaxWidth().height(brushPanelH)
-        else Modifier.padding(if (pop == EditorPopover.BACK_MENU) 8.dp else if (ibisSelectionPanel) 0.dp else 14.dp)
-            .heightIn(max = if (ibisSelectionPanel) 430.dp else 520.dp)
+        else Modifier.padding(if (pop == EditorPopover.BACK_MENU) 8.dp else if (ibisSelectionPanel) 0.dp else if (pop == EditorPopover.LAYERS) 4.dp else 14.dp)
+            .heightIn(max = if (ibisSelectionPanel) 430.dp else if (pop == EditorPopover.LAYERS) (screenH * 0.80f).dp else 520.dp)
             .verticalScroll(popoverScroll),
-        verticalArrangement = Arrangement.spacedBy(if (pop == EditorPopover.BACK_MENU) 1.dp else if (ibisBrushPanel || ibisSelectionPanel) 7.dp else 10.dp)
+        verticalArrangement = Arrangement.spacedBy(if (pop == EditorPopover.BACK_MENU) 1.dp else if (pop == EditorPopover.LAYERS) 3.dp else if (ibisBrushPanel || ibisSelectionPanel) 7.dp else 10.dp)
     ) {
         val title = when(pop) { EditorPopover.VIEW->"View"; EditorPopover.SELECTION->"Selection"; EditorPopover.STABILIZER->"Stabilizer"; EditorPopover.SHAPE->"Shape"; EditorPopover.RULER->"Ruler"; EditorPopover.MATERIAL->"Material Browser"; EditorPopover.TOOL_SELECT->"Select Tool"; EditorPopover.TOOL_PROPERTIES->"Tool / Brush Properties"; EditorPopover.COLOR->"Color"; EditorPopover.LAYERS->"Layer"; EditorPopover.BACK_MENU->"Menu" }
-        if (!ibisBrushPanel && pop != EditorPopover.VIEW) Text(title, color=if (ibisSelectionPanel) Color(0xFF171717) else Color.White, fontWeight=FontWeight.SemiBold, fontSize=if (pop == EditorPopover.BACK_MENU) 15.sp else 18.sp, modifier = if (pop == EditorPopover.BACK_MENU) Modifier.padding(start = 10.dp, top = 2.dp, bottom = 2.dp) else Modifier)
+        if (!ibisBrushPanel && pop != EditorPopover.VIEW) Text(title, color=if (ibisSelectionPanel) Color(0xFF171717) else Color.White, fontWeight=FontWeight.SemiBold, fontSize=if (pop == EditorPopover.BACK_MENU) 15.sp else if (pop == EditorPopover.LAYERS) 16.sp else 18.sp, modifier = if (pop == EditorPopover.BACK_MENU) Modifier.padding(start = 10.dp, top = 2.dp, bottom = 2.dp) else if (pop == EditorPopover.LAYERS) Modifier.padding(start = 6.dp, top = 1.dp) else Modifier)
         when(pop) {
             EditorPopover.VIEW -> IbisViewPanel(s, cb)
             EditorPopover.SELECTION -> {
@@ -1410,21 +1410,29 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                 var selMenu by remember { mutableStateOf(false) }
                 var vTick by remember { mutableIntStateOf(0) }
                 var addMenu by remember { mutableStateOf(false) }
-                val rowPx = with(LocalDensity.current) { 71.dp.toPx() }   // 70 dp row + 1 dp divider
-                val panelHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.42f).dp.coerceIn(280.dp, 420.dp)
-                Row(Modifier.fillMaxWidth().height(panelHeight), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                // Proportions copied from ibis: left ~25%, layer list ~65%, tool strip ~10%. Thumbnails take ~30% of a row's width.
+                // The thumbnail bitmaps are rendered in a 1 : 1.285 box (see layerThumbnail in MainActivity), so keep that aspect here.
+                val cfgLayer = androidx.compose.ui.platform.LocalConfiguration.current
+                val layerPanelW = minOf(cfgLayer.screenWidthDp.dp - 8.dp, 560.dp) - 8.dp
+                val listW = (layerPanelW - 6.dp) * 0.65f
+                val thumbW = (listW * 0.30f).coerceIn(52.dp, 110.dp)
+                val thumbH = thumbW * 1.285f
+                val rowDp = thumbH + 10.dp   // thumbnail + the rows' 5 dp top/bottom padding
+                val rowPx = with(LocalDensity.current) { (rowDp + 1.dp).toPx() }   // row + 1 dp divider
+                val panelHeight = (cfgLayer.screenHeightDp * 0.46f).dp.coerceIn(300.dp, 480.dp)
+                Row(Modifier.fillMaxWidth().height(panelHeight), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     // Left: preview + layer actions
-                    Column(Modifier.width(96.dp).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(if (matte) theme.colors.workspace else Color.Black)) {
-                        Box(Modifier.weight(1f).fillMaxWidth().background(layerToolbar).padding(8.dp), contentAlignment = Alignment.Center) {
+                    Column(Modifier.weight(0.25f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(if (matte) theme.colors.workspace else Color.Black)) {
+                        Box(Modifier.weight(1f).fillMaxWidth().background(layerToolbar).padding(2.dp), contentAlignment = Alignment.Center) {
                             Canvas(Modifier.fillMaxSize().clip(RoundedCornerShape(3.dp))) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 8.dp.toPx()) }
                             val preview = remember(active?.id, s.thumbnailRevision, s.layers.size) { active?.let { a -> cb.layerThumbnail(a.id)?.asImageBitmap() } }
                             if (preview != null) Image(preview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
                         }
-                        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        Row(Modifier.fillMaxWidth().padding(top = 3.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                             // ibis: "+" adds a layer straight away; the second button opens the layer-type menu.
-                            PanelIcon("plus", "Add layer") { cb.addLayer() }
+                            PanelIcon("plus", "Add layer", box = 40.dp) { cb.addLayer() }
                             Box {
-                                PanelIcon("layer_menu", "More layer options") { addMenu = true }
+                                PanelIcon("layer_menu", "More layer options", box = 40.dp) { addMenu = true }
                                 DropdownMenu(addMenu, { addMenu = false }) {
                                     DropdownMenuItem(text = { Text("Add Folder") }, leadingIcon = { MonoIcon("folder", Modifier.size(24.dp), 1.5.dp) }, onClick = { cb.addFolder(); addMenu = false })
                                     DropdownMenuItem(text = { Text("Add Vector Layer") }, leadingIcon = { MonoIcon("vector", Modifier.size(24.dp), 1.5.dp) }, onClick = { cb.vectorLayerAction(-1, 6); addMenu = false; vTick++ })
@@ -1434,25 +1442,25 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             }
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                            PanelIcon("merge", "Merge down") { cb.mergeDown() }
-                            PanelIcon("camera", "Import photo as layer") { vm.closePopover(); cb.importImage() }
+                            PanelIcon("merge", "Merge down", box = 40.dp) { cb.mergeDown() }
+                            PanelIcon("camera", "Import photo as layer", box = 40.dp) { vm.closePopover(); cb.importImage() }
                         }
-                        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                            PanelIcon("clear", "Clear layer") { cb.clearLayer() }
-                            PanelIcon("invert_color", "Invert layer colors") { cb.invertLayer() }
+                        Row(Modifier.fillMaxWidth().padding(bottom = 3.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            PanelIcon("clear", "Clear layer", box = 40.dp) { cb.clearLayer() }
+                            PanelIcon("invert_color", "Invert layer colors", box = 40.dp) { cb.invertLayer() }
                         }
                     }
                     // Middle: selection layer + layers (top first) + background swatches — laid out like ibis Paint
-                    Column(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(layerPanelColor)) {
+                    Column(Modifier.weight(0.65f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(layerPanelColor)) {
                         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                             Box {
                                 Row(
-                                    Modifier.fillMaxWidth().height(70.dp).background(if (s.selectionLayerActive) layerSelectedColor else layerRowColor)
+                                    Modifier.fillMaxWidth().height(rowDp).background(if (s.selectionLayerActive) layerSelectedColor else layerRowColor)
                                         // Like ibis Paint: first tap makes it the active layer, tapping it again opens its menu.
                                         .clickable { if (s.selectionLayerActive) selMenu = true else cb.selectSelectionLayer() }.padding(5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Box(Modifier.size(width = 49.dp, height = 63.dp).clip(RoundedCornerShape(3.dp)).border(if (s.selectionLayerActive) 2.dp else 1.dp, if (s.selectionLayerActive) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF999999), RoundedCornerShape(3.dp))) {
+                                    Box(Modifier.size(width = thumbW, height = thumbH).clip(RoundedCornerShape(3.dp)).border(if (s.selectionLayerActive) 2.dp else 1.dp, if (s.selectionLayerActive) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF999999), RoundedCornerShape(3.dp))) {
                                         Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFFADFE8), Color.White, 8.dp.toPx()) }
                                         // Shows the lasso/selection area in blue so the active selection is visible at a glance.
                                         val selThumb = remember(s.hasSelection, s.thumbnailRevision) { if (s.hasSelection) cb.selectionThumbnail()?.asImageBitmap() else null }
@@ -1480,12 +1488,12 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             vectorItems.asReversed().forEach { v ->
                                 val vSelected = v.active && s.activeTool.startsWith("vector") && !s.selectionLayerActive
                                 Row(
-                                    Modifier.fillMaxWidth().height(70.dp).background(if (vSelected) layerSelectedColor else layerRowColor)
+                                    Modifier.fillMaxWidth().height(rowDp).background(if (vSelected) layerSelectedColor else layerRowColor)
                                         .clickable { cb.vectorLayerAction(v.index, 0); vTick++ }.padding(5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     // ibis: a vector layer's thumbnail carries a small shapes badge, so it reads differently from raster layers.
-                                    Box(Modifier.size(width = 49.dp, height = 63.dp).clip(RoundedCornerShape(3.dp)).border(if (vSelected) 2.dp else 1.dp, if (vSelected) theme.colors.accent else Color(0xFF9A9A9A), RoundedCornerShape(3.dp))) {
+                                    Box(Modifier.size(width = thumbW, height = thumbH).clip(RoundedCornerShape(3.dp)).border(if (vSelected) 2.dp else 1.dp, if (vSelected) theme.colors.accent else Color(0xFF9A9A9A), RoundedCornerShape(3.dp))) {
                                         Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 8.dp.toPx()) }
                                         // Live preview of the layer's shapes (redrawn whenever the panel opens or the artwork changes).
                                         val vThumb = remember(vTick, s.thumbnailRevision, s.openPopover, v.index, v.objectCount) { cb.vectorLayerThumbnail(v.index)?.asImageBitmap() }
@@ -1561,7 +1569,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                     // Same look as a layer row (like ibis): thumbnail with a folder badge, name, eye, opacity and blend, drag handle.
                                     Box {
                                     Row(
-                                        Modifier.fillMaxWidth().height(70.dp).zIndex(if (fDragging) 1f else 0f).graphicsLayer {
+                                        Modifier.fillMaxWidth().height(rowDp).zIndex(if (fDragging) 1f else 0f).graphicsLayer {
                                             translationY = if (fDragging) dragShiftPx() else 0f
                                             if (fDragging) { scaleX = 1.03f; scaleY = 1.03f; shadowElevation = 14f }
                                         }.background(if (i == dropTargetIdx) theme.colors.accent.copy(alpha = 0.35f) else layerRowColor)
@@ -1570,14 +1578,14 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                             .padding(start = (5 + 14 * row.depth).dp, top = 5.dp, end = 4.dp, bottom = 5.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Box(Modifier.size(width = 49.dp, height = 63.dp).clip(RoundedCornerShape(3.dp)).border(1.dp, Color(0xFFAAAAAA), RoundedCornerShape(3.dp))) {
+                                        Box(Modifier.size(width = thumbW, height = thumbH).clip(RoundedCornerShape(3.dp)).border(1.dp, Color(0xFFAAAAAA), RoundedCornerShape(3.dp))) {
                                             Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 7.dp.toPx()) }
                                             Box(Modifier.align(Alignment.BottomStart).padding(2.dp).size(22.dp).background(Color.White, RoundedCornerShape(3.dp)), contentAlignment = Alignment.Center) {
                                                 MonoIcon("folder", Modifier.size(18.dp), 1.4.dp, Color(0xFF333333))
                                             }
                                         }
                                         Box(Modifier.weight(1f).fillMaxHeight().padding(start = 4.dp)) {
-                                            Text(row.name + (if (row.collapsed) "  ▸" else "  ▾"), Modifier.align(Alignment.TopStart), color = folderInk, fontSize = 16.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                            Text(row.name + (if (row.collapsed) "  ▸" else "  ▾"), Modifier.align(Alignment.TopStart), color = folderInk, fontSize = 17.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                             Box(Modifier.align(Alignment.CenterStart).size(36.dp).clip(CircleShape).clickable { cb.folderAction(row.ordinal, 1) }, contentAlignment = Alignment.Center) {
                                                 MonoIcon(if (row.visible) "eye" else "eye_off", Modifier.size(26.dp), 1.8.dp, AppUiThemePalette.icon)
                                             }
@@ -1588,7 +1596,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                         }
                                         // Drag handle: moves the whole folder (with its layers) like a layer.
                                         Box(
-                                            Modifier.size(width = 28.dp, height = 54.dp).pointerInput(row.ordinal, rowPx) {
+                                            Modifier.size(width = 32.dp, height = rowDp - 10.dp).pointerInput(row.ordinal, rowPx) {
                                                 detectDragGestures(
                                                     onDragStart = { dragId = "folder${row.ordinal}"; dragY = 0f },
                                                     onDrag = { change, amount -> change.consume(); dragY += amount.y },
@@ -1635,7 +1643,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                     shiftTarget, if (dragId == null) androidx.compose.animation.core.snap() else androidx.compose.animation.core.tween(140), label = "rowShift"
                                 )
                                 Row(
-                                    Modifier.fillMaxWidth().height(70.dp).zIndex(if (dragging) 1f else 0f).drawBehind {
+                                    Modifier.fillMaxWidth().height(rowDp).zIndex(if (dragging) 1f else 0f).drawBehind {
                                         // ibis: a vertical line on the left shows which folder(s) this layer belongs to.
                                         for (k in 1..row.depth) { val x = (4 + 14 * (k - 1)).dp.toPx(); drawLine(Color(0xFF4A4A4A), Offset(x, 0f), Offset(x, size.height), 2.dp.toPx()) }
                                     }.graphicsLayer {
@@ -1647,24 +1655,24 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     val thumb = remember(layer.id, s.thumbnailRevision, s.layers.size) { cb.layerThumbnail(layer.id)?.asImageBitmap() }
-                                    Box(Modifier.size(width = 49.dp, height = 63.dp).clip(RoundedCornerShape(3.dp)).border(if (selected) 2.dp else 1.dp, if (selected) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFFAAAAAA), RoundedCornerShape(3.dp))) {
+                                    Box(Modifier.size(width = thumbW, height = thumbH).clip(RoundedCornerShape(3.dp)).border(if (selected) 2.dp else 1.dp, if (selected) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFFAAAAAA), RoundedCornerShape(3.dp))) {
                                         Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 7.dp.toPx()) }
                                         if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
                                     }
                                     // ibis: name top-left, eye mid-left, opacity over blend mode in the middle, drag handle at the right
                                     Box(Modifier.weight(1f).fillMaxHeight().padding(start = 4.dp)) {
-                                        Text(layer.name, Modifier.align(Alignment.TopStart), color = layerInk, fontSize = 16.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                        Text(layer.name, Modifier.align(Alignment.TopStart), color = layerInk, fontSize = 17.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                         Box(Modifier.align(Alignment.CenterStart).size(36.dp).clip(CircleShape).clickable { cb.layerVisibility(layer.id) }, contentAlignment = Alignment.Center) {
                                             MonoIcon(if (layer.visible) "eye" else "eye_off", Modifier.size(26.dp), 1.8.dp, AppUiThemePalette.icon)
                                         }
                                         Column(Modifier.align(Alignment.BottomCenter).padding(start = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("${(layer.opacity * 100).toInt()}%", color = layerInk, fontSize = 15.sp, maxLines = 1)
-                                            Text(layer.blendMode, color = layerInk, fontSize = 15.sp, maxLines = 1, softWrap = false)
+                                            Text("${(layer.opacity * 100).toInt()}%", color = layerInk, fontSize = 16.sp, maxLines = 1)
+                                            Text(layer.blendMode, color = layerInk, fontSize = 16.sp, maxLines = 1, softWrap = false)
                                         }
                                     }
                                     // Drag handle: drag up/down to reorder; releases by whole rows.
                                     Box(
-                                        Modifier.size(width = 28.dp, height = 54.dp).pointerInput(layer.id, rowPx) {
+                                        Modifier.size(width = 32.dp, height = rowDp - 10.dp).pointerInput(layer.id, rowPx) {
                                             detectDragGestures(
                                                 onDragStart = { dragId = layer.id; dragY = 0f },
                                                 onDrag = { change, amount -> change.consume(); dragY += amount.y },
@@ -1692,13 +1700,13 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             } } }
                         }
                         // Canvas preview controls; these never toggle or modify an artwork layer.
-                        Row(Modifier.fillMaxWidth().background(layerCanvasBar).padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Canvas", color = layerInk, fontSize = 15.sp, maxLines = 1, softWrap = false)
+                        Row(Modifier.fillMaxWidth().background(layerCanvasBar).padding(horizontal = 5.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Background", color = layerInk, fontSize = 14.sp, maxLines = 1, softWrap = false)
                             Spacer(Modifier.weight(1f))
                             val sel = s.paperMode.coerceIn(0, 3)
                             Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                 (0..3).forEach { i ->
-                                    Box(Modifier.size(26.dp).border(if (sel == i) 2.dp else 1.dp, if (sel == i) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF777777)).clickable { vm.update { it.copy(paperMode = i) }; cb.setPaperMode(i) }) {
+                                    Box(Modifier.size(30.dp).border(if (sel == i) 2.dp else 1.dp, if (sel == i) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF777777)).clickable { vm.update { it.copy(paperMode = i) }; cb.setPaperMode(i) }) {
                                         when (i) {
                                             0 -> Box(Modifier.fillMaxSize().background(Color.White))
                                             1 -> Canvas(Modifier.fillMaxSize()) { drawChecker(Color.White, Color(0xFFD0D0D0), 6.dp.toPx()) }
@@ -1714,14 +1722,14 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                     var fxMenu by remember { mutableStateOf(false) }
                     var moreMenu by remember { mutableStateOf(false) }
                     var layerMenu by remember { mutableStateOf(false) }
-                    Column(Modifier.width(46.dp).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(if (matte) theme.colors.workspace else Color.Black), verticalArrangement = Arrangement.SpaceEvenly, horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(Modifier.weight(0.10f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(if (matte) theme.colors.workspace else Color.Black), verticalArrangement = Arrangement.SpaceEvenly, horizontalAlignment = Alignment.CenterHorizontally) {
                         if (s.selectionLayerActive) {
-                            PanelIcon("deselect", "Deselect") { cb.selectionAction(2) }
-                            PanelIcon("invert", "Invert selection") { cb.selectionAction(1) }
-                            PanelIcon("move", "Move selection") { vm.closePopover(); cb.selectionExtra(1) }
-                            PanelIcon("trash", "Clear pixels inside selection") { cb.selectionExtra(2) }
+                            PanelIcon("deselect", "Deselect", box = 32.dp) { cb.selectionAction(2) }
+                            PanelIcon("invert", "Invert selection", box = 32.dp) { cb.selectionAction(1) }
+                            PanelIcon("move", "Move selection", box = 32.dp) { vm.closePopover(); cb.selectionExtra(1) }
+                            PanelIcon("trash", "Clear pixels inside selection", box = 32.dp) { cb.selectionExtra(2) }
                             Box {
-                                Text("FX", Modifier.clip(RoundedCornerShape(6.dp)).clickable { fxMenu = true }.padding(horizontal = 4.dp, vertical = 6.dp), color = AppUiThemePalette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                Text("FX", Modifier.clip(RoundedCornerShape(6.dp)).clickable { fxMenu = true }.padding(horizontal = 2.dp, vertical = 6.dp), color = AppUiThemePalette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                                 DropdownMenu(fxMenu, { fxMenu = false }) {
                                     DropdownMenuItem(text = { Text("Expand 3 px") }, onClick = { cb.expandSelection(3); fxMenu = false })
                                     DropdownMenuItem(text = { Text("Shrink 3 px") }, onClick = { cb.expandSelection(-3); fxMenu = false })
@@ -1729,7 +1737,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                 }
                             }
                             Box {
-                                PanelIcon("more", "More selection options") { moreMenu = true }
+                                PanelIcon("more", "More selection options", box = 32.dp) { moreMenu = true }
                                 DropdownMenu(moreMenu, { moreMenu = false }) {
                                     DropdownMenuItem(text = { Text("Select all") }, onClick = { cb.selectionExtra(0); moreMenu = false })
                                     DropdownMenuItem(text = { Text("Show / hide overlay") }, onClick = { cb.selectionAction(0); moreMenu = false })
@@ -1738,16 +1746,16 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                 }
                             }
                         } else {
-                            PanelIcon("move", "Transform") { vm.closePopover(); cb.openTransformPanel() }
-                            PanelIcon("flip_h", "Flip layer horizontally") { cb.flipLayer(true) }
-                            PanelIcon("flip_v", "Flip layer vertically") { cb.flipLayer(false) }
-                            PanelIcon("arrow_up", "Move layer up") { active?.let { cb.moveLayer(it.id, 1) } }
-                            PanelIcon("arrow_down", "Move layer down") { active?.let { cb.moveLayer(it.id, -1) } }
-                            PanelIcon("trash", "Delete layer") { cb.deleteLayer() }
-                            Text("FX", Modifier.clip(RoundedCornerShape(6.dp)).clickable { vm.closePopover(); cb.openLayerPanel() }.padding(horizontal = 4.dp, vertical = 6.dp), color = AppUiThemePalette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            PanelIcon("move", "Transform", box = 32.dp) { vm.closePopover(); cb.openTransformPanel() }
+                            PanelIcon("flip_h", "Flip layer horizontally", box = 32.dp) { cb.flipLayer(true) }
+                            PanelIcon("flip_v", "Flip layer vertically", box = 32.dp) { cb.flipLayer(false) }
+                            PanelIcon("arrow_up", "Move layer up", box = 32.dp) { active?.let { cb.moveLayer(it.id, 1) } }
+                            PanelIcon("arrow_down", "Move layer down", box = 32.dp) { active?.let { cb.moveLayer(it.id, -1) } }
+                            PanelIcon("trash", "Delete layer", box = 32.dp) { cb.deleteLayer() }
+                            Text("FX", Modifier.clip(RoundedCornerShape(6.dp)).clickable { vm.closePopover(); cb.openLayerPanel() }.padding(horizontal = 2.dp, vertical = 6.dp), color = AppUiThemePalette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                             // ibis-style ⋮ : opens the layer function popup
                             Box {
-                                PanelIcon("more", "More layer options") { layerMenu = true }
+                                PanelIcon("more", "More layer options", box = 32.dp) { layerMenu = true }
                                 if (layerMenu) {
                                     val gapPx = with(LocalDensity.current) { 10.dp.roundToPx() }
                                     Popup(popupPositionProvider = remember(gapPx) { LayerMenuPositionProvider(gapPx) }, onDismissRequest = { layerMenu = false }, properties = PopupProperties(focusable = true)) {
@@ -1760,11 +1768,11 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                 }
                 // Clipping + alpha lock + blend mode
                 var blendOpen by remember { mutableStateOf(false) }
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (AppUiThemePalette.activeTheme.matteLayout) AppUiThemePalette.recessedSurface else Color.Black).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (AppUiThemePalette.activeTheme.matteLayout) AppUiThemePalette.recessedSurface else Color.Black).padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PanelIcon("clip", "Clipping", active = active?.clipped == true) { cb.toggleClipping() }
                     PanelIcon("alpha_lock", "Alpha lock", active = active?.alphaLocked == true) { cb.toggleLayerAlphaLock() }
                     Box(Modifier.weight(1f)) {
-                        Row(Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(4.dp)).background(Color(0xFF8C8C8C)).clickable { blendOpen = true }.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.fillMaxWidth().height(42.dp).clip(RoundedCornerShape(4.dp)).background(Color(0xFF8C8C8C)).clickable { blendOpen = true }.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(blendLabel(active?.blendMode ?: "Normal"), Modifier.weight(1f), color = Color.White, fontSize = 16.sp)
                             Canvas(Modifier.size(14.dp, 9.dp)) {
                                 drawLine(Color.White, Offset(0f, size.height), Offset(size.width / 2f, 0f), 2.dp.toPx(), cap = StrokeCap.Round)
@@ -1780,7 +1788,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                     }
                 }
                 active?.let { a ->
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (AppUiThemePalette.activeTheme.matteLayout) AppUiThemePalette.recessedSurface else Color(0xFF3C3C3C)).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (AppUiThemePalette.activeTheme.matteLayout) AppUiThemePalette.recessedSurface else Color(0xFF3C3C3C)).padding(horizontal = 4.dp, vertical = 0.dp)) {
                         SliderRow("${(a.opacity * 100).toInt()}%", a.opacity, 0f..1f, { v -> cb.setLayerOpacity(v) }, null, true, step = 0.01f, labelColor = AppUiThemePalette.textPrimary, labelWidth = 46.dp, onStart = { cb.beginHistoryTransaction("Layer Opacity") }, onEnd = { cb.endHistoryTransaction() })
                     }
                 }
@@ -1849,8 +1857,8 @@ private val IbisTools = listOf(
     }
 }
 
-@Composable private fun PanelIcon(name: String, description: String, active: Boolean = false, onClick: () -> Unit) {
-    Box(Modifier.size(36.dp).clip(CircleShape).background(if (active) Color(0x40FFFFFF) else Color.Transparent).semantics { contentDescription = description }.clickable(onClick = onClick), contentAlignment = Alignment.Center) { MonoIcon(name, Modifier.size(24.dp), 1.8.dp) }
+@Composable private fun PanelIcon(name: String, description: String, active: Boolean = false, box: Dp = 36.dp, onClick: () -> Unit) {
+    Box(Modifier.size(box).clip(CircleShape).background(if (active) Color(0x40FFFFFF) else Color.Transparent).semantics { contentDescription = description }.clickable(onClick = onClick), contentAlignment = Alignment.Center) { MonoIcon(name, Modifier.size(box * 0.68f), 1.8.dp) }
 }
 
 @Composable private fun MenuDivider() {

@@ -52,7 +52,11 @@ class CanvasEditorBridge(
         val oldSelection = canvas.onSelectionStateChanged
         canvas.onSelectionStateChanged = {
             oldSelection?.invoke()
-            stateHolder.update { it.copy(hasSelection = canvas.hasActiveSelection(), thumbnailRevision = it.thumbnailRevision + 1L) }
+            // Only bump the revision when the selection really changed; bumping on every call made each move event recompose the UI (transform lag).
+            val gen = canvas.selectionMaskGeneration()
+            val changed = gen != lastSelectionGeneration
+            lastSelectionGeneration = gen
+            stateHolder.update { it.copy(hasSelection = canvas.hasActiveSelection(), thumbnailRevision = if (changed) it.thumbnailRevision + 1L else it.thumbnailRevision) }
             onEvent?.invoke(CanvasEditorEvent.SelectionChanged(canvas.hasActiveSelection()))
         }
         publishDocument()
@@ -107,6 +111,8 @@ class CanvasEditorBridge(
         onEvent?.invoke(CanvasEditorEvent.TransformRotationChanged(applied, isActive))
         return applied
     }
+
+    private var lastSelectionGeneration = -1
 
     fun publishHistory(canUndo: Boolean = canvas.canUndo, canRedo: Boolean = canvas.canRedo) {
         val undoLabel = canvas.undoDescription

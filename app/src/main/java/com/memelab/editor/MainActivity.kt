@@ -886,8 +886,8 @@ class MainActivity : ComponentActivity() {
                 refreshComposeLayers()
             },
             saveLayerTransparentPng = { saveActiveLayerAsTransparentPng() },
-            selectionThumbnail = { canvas.selectionThumbnail(150, 1.285f) },
-            layerThumbnail = { id -> canvasEditorBridge.layerIndex(id).takeIf { it >= 0 }?.let { canvas.layerThumbnail(it, 150, 1.285f) } },
+            selectionThumbnail = { canvas.selectionThumbnail(240, 1.285f) },
+            layerThumbnail = { id -> canvasEditorBridge.layerIndex(id).takeIf { it >= 0 }?.let { canvas.layerThumbnail(it, 240, 1.285f) } },
             expandSelection = { px -> if (px != 0) canvas.adjustSelectionBounds(px); syncSelectionState(); composeSelectionPanel?.refresh() },
             featherSelection = { radius -> canvas.featherSelection(radius); syncSelectionState(); composeSelectionPanel?.refresh() },
             createSelectionBorder = { width -> canvas.createSelectionBorder(width); syncSelectionState(); composeSelectionPanel?.refresh() },

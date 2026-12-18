@@ -2180,6 +2180,9 @@ class MemeCanvasView(context: Context) : View(context) {
     // v4_34: ibis-style marching ants (black/white dashes that crawl), no blue fill. The outline path is cached per mask version.
     private var antsPath: Path? = null
     private var antsGeneration = -1
+    private var fingersDown = false
+    /** Changes whenever the selection mask's pixels change (used to refresh the Selection Layer thumbnail only when needed). */
+    fun selectionMaskGeneration(): Int = selectionMask?.takeUnless { it.isRecycled }?.generationId ?: 0
     private var antsMask: Bitmap? = null
     private fun rebuildAntsPath(mask: Bitmap): Path {
         val w = mask.width; val h = mask.height
@@ -2207,22 +2210,19 @@ class MemeCanvasView(context: Context) : View(context) {
         val sc = canvasScale().coerceAtLeast(0.01f)
         val dash = 10f / sc   // 10 px dash, 10 px gap (screen px) - longer and clearly spaced like ibis
         selectionMarchingPaint.strokeWidth = 1.5f / sc
-        // Slow, steady crawl: 10 screen px per second = one dash-and-gap every 2 s (the old 2 cycles/s read as flicker).
-        val phase = ((android.os.SystemClock.uptimeMillis() % 100_000L) * 0.010f % 20f) / sc
+        // Slow crawl of exactly 1 screen pixel every 100 ms (10 px/s). Whole-pixel steps keep the thin line crisp; sub-pixel motion made it shimmer.
+        val phase = ((android.os.SystemClock.uptimeMillis() / 100L) % 20L).toFloat() / sc
         selectionMarchingPaint.pathEffect = null
         selectionMarchingPaint.color = Color.WHITE; canvas.drawPath(path, selectionMarchingPaint)
         selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(dash, dash), phase)
         selectionMarchingPaint.color = Color.BLACK; canvas.drawPath(path, selectionMarchingPaint)
         selectionMarchingPaint.pathEffect = null
-        if (!isPressed && !brushStrokeInProgress) {
-            // ~20 fps is plenty for a slow crawl, and only the selection's screen box is redrawn (the full canvas when the selection is being moved).
-            if (liftedLayer != null) postInvalidateDelayed(50)
-            else {
-                val rb = RectF(); path.computeBounds(rb, true)
-                val corners = listOf(documentToScreen(rb.left, rb.top), documentToScreen(rb.right, rb.top), documentToScreen(rb.right, rb.bottom), documentToScreen(rb.left, rb.bottom))
-                val pad = 6
-                postInvalidateDelayed(50, corners.minOf { it.x }.toInt() - pad, corners.minOf { it.y }.toInt() - pad, corners.maxOf { it.x }.toInt() + pad, corners.maxOf { it.y }.toInt() + pad)
-            }
+        // The ants stand still while a finger is down or the selection is being transformed, so moving/transforming gets every frame; they resume afterwards.
+        if (!fingersDown && !brushStrokeInProgress && liftedLayer == null && !selectionTransformMode && panelXform == null) {
+            val rb = RectF(); path.computeBounds(rb, true)
+            val corners = listOf(documentToScreen(rb.left, rb.top), documentToScreen(rb.right, rb.top), documentToScreen(rb.right, rb.bottom), documentToScreen(rb.left, rb.bottom))
+            val pad = 6
+            postInvalidateDelayed(100, corners.minOf { it.x }.toInt() - pad, corners.minOf { it.y }.toInt() - pad, corners.maxOf { it.x }.toInt() + pad, corners.maxOf { it.y }.toInt() + pad)
         }
     }
 
@@ -3572,6 +3572,10 @@ class MemeCanvasView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> fingersDown = true
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { fingersDown = false; if (hasSelection) invalidate() }   // restart the ants
+        }
         if (gradientCanvasEditLayerId == null && handleViewportGesture(event)) return true
         if (activeTool == CanvasTool.FILL && !fillContinuous && !fillReplaying && !navSynthetic && !selectionTransformMode && panelXform == null && gradientCanvasEditLayerId == null) {
             when (event.actionMasked) {
