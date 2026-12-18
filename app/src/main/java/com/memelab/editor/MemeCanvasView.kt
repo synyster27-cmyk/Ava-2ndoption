@@ -1803,6 +1803,53 @@ class MemeCanvasView(context: Context) : View(context) {
         if (node is LayerFolder) node.children.forEach(::disposeNodeMasks)
     }
 
+    /**
+     * Drag-and-drop in the Layer panel. The layer lands just below ([below] = true) or above the target row, in the target's own folder.
+     * A folder row as target means: below = inside it at the top, above = directly above the folder.
+     */
+    fun dropLayerAt(layerId: String, targetLayerId: String?, targetFolder: LayerFolder?, below: Boolean): Boolean {
+        val layer = layers.firstOrNull { it.stableId == layerId } ?: return false
+        val node = findTreeLeaf(currentLayerTree().roots, layer) ?: return false
+        return dropNodeAt(node, targetLayerId, targetFolder, below)
+    }
+    fun dropFolderAt(folder: LayerFolder, targetLayerId: String?, targetFolder: LayerFolder?, below: Boolean): Boolean =
+        dropNodeAt(folder, targetLayerId, targetFolder, below)
+
+    private fun dropNodeAt(node: LayerNode, targetLayerId: String?, targetFolder: LayerFolder?, below: Boolean): Boolean {
+        val tree = currentLayerTree()
+        val source = tree.findParent(node) ?: return false
+        val destList: MutableList<LayerNode>; var destIndex: Int
+        if (targetFolder != null) {
+            // A folder can't go into itself or into one of its own sub-folders.
+            if (node === targetFolder || (node is LayerFolder && containsNode(node, targetFolder))) return false
+            if (below) { destList = targetFolder.children; destIndex = targetFolder.children.size }
+            else { destList = tree.findParent(targetFolder) ?: return false; destIndex = destList.indexOf(targetFolder) + 1 }
+        } else {
+            val targetLayer = layers.firstOrNull { it.stableId == targetLayerId } ?: return false
+            val targetNode = findTreeLeaf(tree.roots, targetLayer) ?: return false
+            if (node is LayerFolder && containsNode(node, targetNode)) return false
+            destList = tree.findParent(targetNode) ?: return false
+            val at = destList.indexOf(targetNode)
+            destIndex = if (below) at else at + 1   // lists run bottom to top
+        }
+        if (node === (destList.getOrNull(destIndex.coerceIn(0, (destList.size - 1).coerceAtLeast(0))))) return false
+        checkpointFor("Move Layer")
+        val from = source.indexOf(node); source.removeAt(from)
+        if (source === destList && from < destIndex) destIndex--
+        destList.add(destIndex.coerceIn(0, destList.size), node)
+        installLayerTree(tree)
+        if (node is LayerLeaf) activeLayerIndex = layers.indexOf(node.layer).coerceAtLeast(0)
+        invalidate()
+        return true
+    }
+    /** Dissolves a folder: its layers stay, in the same place in the stack. */
+    fun ungroupFolder(folder: LayerFolder): Boolean {
+        val tree = currentLayerTree(); val parent = tree.findParent(folder) ?: return false
+        checkpointFor("Ungroup Folder")
+        val at = parent.indexOf(folder); parent.removeAt(at); parent.addAll(at, folder.children)
+        installLayerTree(tree); return true
+    }
+    fun setFolderVisible(folder: LayerFolder, visible: Boolean) { checkpointFor(if (visible) "Show Folder" else "Hide Folder"); folder.visible = visible; invalidateAllCanvasTiles(); invalidate() }
     fun deleteFolder(folder: LayerFolder): Boolean {
         val tree = currentLayerTree(); if (tree.findParent(folder) == null) return false
         checkpointFor("Delete Folder")
@@ -2158,23 +2205,23 @@ class MemeCanvasView(context: Context) : View(context) {
         }
         val path = antsPath ?: return
         val sc = canvasScale().coerceAtLeast(0.01f)
-        val dash = 6f / sc
+        val dash = 10f / sc   // 10 px dash, 10 px gap (screen px) - longer and clearly spaced like ibis
         selectionMarchingPaint.strokeWidth = 1.5f / sc
-        // Continuous flow (about 24 screen px per second) instead of 12 jumping steps, so the dashes glide like ibis.
-        val phase = ((android.os.SystemClock.uptimeMillis() % 100_000L) * 0.024f % 12f) / sc
+        // Slow, steady crawl: 10 screen px per second = one dash-and-gap every 2 s (the old 2 cycles/s read as flicker).
+        val phase = ((android.os.SystemClock.uptimeMillis() % 100_000L) * 0.010f % 20f) / sc
         selectionMarchingPaint.pathEffect = null
         selectionMarchingPaint.color = Color.WHITE; canvas.drawPath(path, selectionMarchingPaint)
         selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(dash, dash), phase)
         selectionMarchingPaint.color = Color.BLACK; canvas.drawPath(path, selectionMarchingPaint)
         selectionMarchingPaint.pathEffect = null
         if (!isPressed && !brushStrokeInProgress) {
-            // ~30 fps, and only the selection's screen box is redrawn (the full canvas when the selection is being moved).
-            if (liftedLayer != null) postInvalidateDelayed(33)
+            // ~20 fps is plenty for a slow crawl, and only the selection's screen box is redrawn (the full canvas when the selection is being moved).
+            if (liftedLayer != null) postInvalidateDelayed(50)
             else {
                 val rb = RectF(); path.computeBounds(rb, true)
                 val corners = listOf(documentToScreen(rb.left, rb.top), documentToScreen(rb.right, rb.top), documentToScreen(rb.right, rb.bottom), documentToScreen(rb.left, rb.bottom))
                 val pad = 6
-                postInvalidateDelayed(33, corners.minOf { it.x }.toInt() - pad, corners.minOf { it.y }.toInt() - pad, corners.maxOf { it.x }.toInt() + pad, corners.maxOf { it.y }.toInt() + pad)
+                postInvalidateDelayed(50, corners.minOf { it.x }.toInt() - pad, corners.minOf { it.y }.toInt() - pad, corners.maxOf { it.x }.toInt() + pad, corners.maxOf { it.y }.toInt() + pad)
             }
         }
     }
@@ -7374,27 +7421,52 @@ class MemeCanvasView(context: Context) : View(context) {
     }
 
     /** Light-blue preview of the current selection for the Selection Layer row (null when nothing is selected). */
-    fun selectionThumbnail(size: Int = 96): Bitmap? {
+    fun selectionThumbnail(size: Int = 96, tall: Float = 1f): Bitmap? {
         if (!hasSelection) return null
         val mask = selectionMask?.takeUnless { it.isRecycled } ?: return null
         val dw = documentWidth.coerceAtLeast(1).toFloat(); val dh = documentHeight.coerceAtLeast(1).toFloat()
-        val thumb = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val s = minOf(size / dw, size / dh)
-        val left = (size - dw * s) / 2f; val top = (size - dh * s) / 2f
+        val thumb = Bitmap.createBitmap(size, (size * tall).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val th = size * tall
+        val s = minOf(size / dw, th / dh)
+        val left = (size - dw * s) / 2f; val top = (th - dh * s) / 2f
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { color = Color.argb(215, 100, 100, 255) } // an ALPHA_8 mask is painted with the paint colour
         Canvas(thumb).drawBitmap(mask, null, RectF(left, top, left + dw * s, top + dh * s), paint)
         return thumb
     }
-    fun layerThumbnail(index: Int, size: Int = 96): Bitmap? {
+    /** Thumbnail of one vector layer's shapes, drawn from the live vector document (transparent background). */
+    fun vectorLayerThumbnail(index: Int, size: Int = 96, tall: Float = 1f): Bitmap? {
+        if (vectorDocument.layers.getOrNull(index) == null) return null
+        val dw = documentWidth.coerceAtLeast(1).toFloat(); val dh = documentHeight.coerceAtLeast(1).toFloat()
+        val thumb = Bitmap.createBitmap(size, (size * tall).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val c = Canvas(thumb)
+        val th = size * tall
+        val s = minOf(size / dw, th / dh)
+        c.translate((size - dw * s) / 2f, (th - dh * s) / 2f); c.scale(s, s)
+        c.clipRect(0f, 0f, dw, dh)
+        vectorDocument.renderLayer(c, index)
+        return thumb
+    }
+    /** ibis "Add Layer from Canvas": copies what the canvas currently shows into a new layer above the active one (one undo step). */
+    fun addLayerFromCanvas(): Boolean {
+        val shot = renderComposite(includePaper = false) ?: return false
+        val index = addPaintLayerAbove(activeLayerIndex)
+        val target = (layers.getOrNull(index) as? PaintLayer)?.bitmap ?: return false
+        Canvas(target).drawBitmap(shot, null, Rect(0, 0, target.width, target.height), Paint(Paint.FILTER_BITMAP_FLAG))
+        if (!shot.isRecycled) shot.recycle()
+        invalidate(); publishHistoryState()
+        return true
+    }
+    fun layerThumbnail(index: Int, size: Int = 96, tall: Float = 1f): Bitmap? {
         val element = layers.getOrNull(index) ?: return null
         val source = when (element) { is PaintLayer -> element.bitmap; is ImageLayer -> element.bitmap }
         if (source.isRecycled) return null
         val dw = documentWidth.coerceAtLeast(1).toFloat(); val dh = documentHeight.coerceAtLeast(1).toFloat()
-        val thumb = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val thumb = Bitmap.createBitmap(size, (size * tall).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
         // Transparent pixels stay transparent; the layer UI supplies a checkerboard backdrop.
         val c = Canvas(thumb)
-        val s = minOf(size / dw, size / dh)
-        c.translate((size - dw * s) / 2f, (size - dh * s) / 2f); c.scale(s, s)
+        val th = size * tall
+        val s = minOf(size / dw, th / dh)
+        c.translate((size - dw * s) / 2f, (th - dh * s) / 2f); c.scale(s, s)
         c.clipRect(0f, 0f, dw, dh)
         // Draw through the layer itself so the thumbnail shows what the canvas shows (position, scale, rotation,
         // opacity, effects) instead of the raw un-transformed bitmap. A hidden layer still gets a real preview.

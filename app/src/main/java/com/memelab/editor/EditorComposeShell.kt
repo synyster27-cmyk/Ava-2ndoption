@@ -74,6 +74,11 @@ data class LayerItem(
     val rasterizable: Boolean = false
 )
 
+/** One visible row of the Layer panel: a layer or a folder header, with its nesting level and parent folder (-1 = top level). */
+sealed interface PanelRow { val depth: Int; val parent: Int }
+data class PanelLayerRow(val layerId: String, override val depth: Int, override val parent: Int) : PanelRow
+data class PanelFolderRow(val ordinal: Int, val name: String, val collapsed: Boolean, val visible: Boolean, override val depth: Int, override val parent: Int, val opacity: Float = 1f, val blendName: String = "Normal") : PanelRow
+
 enum class EditorPopover { VIEW, SELECTION, STABILIZER, SHAPE, RULER, MATERIAL, TOOL_SELECT, TOOL_PROPERTIES, COLOR, LAYERS, BACK_MENU }
 
 data class EditorUiState(
@@ -97,6 +102,8 @@ data class EditorUiState(
     /** Live angle shown in the floating badge while the Transform panel's Angle slider is used. */
     val transformAngleHud: Float? = null,
     val layers: List<LayerItem> = listOf(LayerItem("layer-1", "Layer 1")),
+    /** Folder-aware rows for the Layer panel; empty when the document has no folders (the flat [layers] list is used). */
+    val panelRows: List<PanelRow> = emptyList(),
     val activeLayerId: String = "layer-1",
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
@@ -194,9 +201,16 @@ data class EditorShellCallbacks(
     val vectorLayers: () -> List<VectorLayerItem> = { emptyList() },
     /** action: 0 select, 1 show/hide, 2 lock, 3 delete, 4 move up, 5 move down, 6 add layer, 7 rasterize. */
     val vectorLayerAction: (Int, Int) -> Unit = { _, _ -> },
+    val vectorLayerThumbnail: (Int) -> android.graphics.Bitmap? = { null },
     val undo: () -> Unit = {}, val redo: () -> Unit = {}, val setTool: (String) -> Unit = {},
     val setColor: (Color) -> Unit = {}, val eyedropper: () -> Unit = {}, val addLayer: () -> Unit = {},
-    val deleteLayer: () -> Unit = {}, val duplicateLayer: () -> Unit = {}, val mergeDown: () -> Unit = {},
+    val deleteLayer: () -> Unit = {}, val duplicateLayer: () -> Unit = {}, val mergeDown: () -> Unit = {}, val addLayerFromCanvas: () -> Unit = {}, val addFolder: () -> Unit = {},
+    /** folder ordinal, action: 0 collapse/expand, 1 show/hide, 2 delete with its layers, 3 rename, 4 duplicate, 5 ungroup. */
+    val folderAction: (Int, Int) -> Unit = { _, _ -> },
+    /** Drop a dragged layer relative to a row: (layer id, target layer id or null, target folder ordinal or -1, below). */
+    val dropLayer: (String, String?, Int, Boolean) -> Unit = { _, _, _, _ -> },
+    /** Same for a whole folder: (folder ordinal, target layer id or null, target folder ordinal or -1, below). */
+    val dropFolder: (Int, String?, Int, Boolean) -> Unit = { _, _, _, _ -> },
     val clearLayer: () -> Unit = {}, val invertLayer: () -> Unit = {}, val selectLayer: (String) -> Unit = {}, val layerVisibility: (String) -> Unit = {},
     val setLayerOpacity: (Float) -> Unit = {}, val setLayerBlendMode: (String) -> Unit = {}, val setLayerScreenTone: (String) -> Unit = {}, val toggleLayerAlphaLock: () -> Unit = {}, val moveLayer: (String, Int) -> Unit = { _, _ -> },
     val exportPng: () -> Unit = {}, val exportTransparentPng: () -> Unit = {}, val exportJpg: () -> Unit = {},
@@ -959,6 +973,8 @@ fun FloatingHudBadge(text: String, modifier: Modifier = Modifier) {
             "move" -> { line(.5f,.12f,.5f,.88f); line(.12f,.5f,.88f,.5f); line(.5f,.12f,.38f,.26f); line(.5f,.12f,.62f,.26f); line(.5f,.88f,.38f,.74f); line(.5f,.88f,.62f,.74f); line(.12f,.5f,.26f,.38f); line(.12f,.5f,.26f,.62f); line(.88f,.5f,.74f,.38f); line(.88f,.5f,.74f,.62f) }
             "more" -> { for (yy in listOf(.2f,.5f,.8f)) drawCircle(tint,w*.075f,Offset(w*.5f,h*yy)) }
             "plus" -> { line(.5f,.2f,.5f,.8f); line(.2f,.5f,.8f,.5f) }
+            "folder" -> { drawRect(tint,Offset(w*.12f,h*.3f),androidx.compose.ui.geometry.Size(w*.76f,h*.52f),style=Stroke(sw, pathEffect = sk)); line(.12f,.3f,.12f,.2f); line(.12f,.2f,.4f,.2f); line(.4f,.2f,.5f,.3f) }
+            "layer_menu" -> { drawRect(tint,Offset(w*.14f,h*.14f),androidx.compose.ui.geometry.Size(w*.56f,h*.56f),style=Stroke(sw, pathEffect = sk)); line(.74f,.5f,.74f,.92f); line(.53f,.71f,.95f,.71f) }
             "duplicate" -> { drawRect(tint,Offset(w*.2f,h*.32f),androidx.compose.ui.geometry.Size(w*.5f,h*.5f),style=Stroke(sw, pathEffect = sk)); drawRect(tint,Offset(w*.32f,h*.16f),androidx.compose.ui.geometry.Size(w*.5f,h*.5f),style=Stroke(sw, pathEffect = sk)) }
             "merge" -> { line(.2f,.2f,.8f,.2f); line(.2f,.82f,.8f,.82f); line(.5f,.32f,.5f,.68f); line(.5f,.68f,.34f,.52f); line(.5f,.68f,.66f,.52f) }
             "camera" -> { drawRect(tint,Offset(w*.15f,h*.32f),androidx.compose.ui.geometry.Size(w*.7f,h*.5f),style=Stroke(sw, pathEffect = sk)); drawCircle(tint,w*.14f,Offset(w*.5f,h*.57f),style=Stroke(sw, pathEffect = sk)); line(.38f,.32f,.44f,.2f); line(.44f,.2f,.56f,.2f); line(.56f,.2f,.62f,.32f) }
@@ -1394,7 +1410,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                 var selMenu by remember { mutableStateOf(false) }
                 var vTick by remember { mutableIntStateOf(0) }
                 var addMenu by remember { mutableStateOf(false) }
-                val rowPx = with(LocalDensity.current) { 68.dp.toPx() }
+                val rowPx = with(LocalDensity.current) { 71.dp.toPx() }   // 70 dp row + 1 dp divider
                 val panelHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.42f).dp.coerceIn(280.dp, 420.dp)
                 Row(Modifier.fillMaxWidth().height(panelHeight), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     // Left: preview + layer actions
@@ -1405,14 +1421,17 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             if (preview != null) Image(preview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
                         }
                         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            // ibis: "+" adds a layer straight away; the second button opens the layer-type menu.
+                            PanelIcon("plus", "Add layer") { cb.addLayer() }
                             Box {
-                                PanelIcon("plus", "Add layer") { addMenu = true }
+                                PanelIcon("layer_menu", "More layer options") { addMenu = true }
                                 DropdownMenu(addMenu, { addMenu = false }) {
-                                    DropdownMenuItem(text = { Text("Add Layer") }, onClick = { cb.addLayer(); addMenu = false })
-                                    DropdownMenuItem(text = { Text("Add Vector Layer") }, onClick = { cb.vectorLayerAction(-1, 6); addMenu = false; vTick++ })
+                                    DropdownMenuItem(text = { Text("Add Folder") }, leadingIcon = { MonoIcon("folder", Modifier.size(24.dp), 1.5.dp) }, onClick = { cb.addFolder(); addMenu = false })
+                                    DropdownMenuItem(text = { Text("Add Vector Layer") }, leadingIcon = { MonoIcon("vector", Modifier.size(24.dp), 1.5.dp) }, onClick = { cb.vectorLayerAction(-1, 6); addMenu = false; vTick++ })
+                                    DropdownMenuItem(text = { Text("Duplicate Layer") }, leadingIcon = { MonoIcon("duplicate", Modifier.size(24.dp), 1.5.dp) }, onClick = { cb.duplicateLayer(); addMenu = false })
+                                    DropdownMenuItem(text = { Text("Add Layer from Canvas") }, leadingIcon = { MonoIcon("layers", Modifier.size(24.dp), 1.5.dp) }, onClick = { cb.addLayerFromCanvas(); addMenu = false })
                                 }
                             }
-                            PanelIcon("duplicate", "Duplicate layer") { cb.duplicateLayer() }
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                             PanelIcon("merge", "Merge down") { cb.mergeDown() }
@@ -1428,12 +1447,12 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                             Box {
                                 Row(
-                                    Modifier.fillMaxWidth().height(68.dp).background(if (s.selectionLayerActive) layerSelectedColor else layerRowColor)
+                                    Modifier.fillMaxWidth().height(70.dp).background(if (s.selectionLayerActive) layerSelectedColor else layerRowColor)
                                         // Like ibis Paint: first tap makes it the active layer, tapping it again opens its menu.
                                         .clickable { if (s.selectionLayerActive) selMenu = true else cb.selectSelectionLayer() }.padding(5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Box(Modifier.size(width = 48.dp, height = 58.dp).clip(RoundedCornerShape(4.dp)).border(if (s.selectionLayerActive) 2.dp else 1.dp, if (s.selectionLayerActive) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF999999), RoundedCornerShape(4.dp))) {
+                                    Box(Modifier.size(width = 49.dp, height = 63.dp).clip(RoundedCornerShape(3.dp)).border(if (s.selectionLayerActive) 2.dp else 1.dp, if (s.selectionLayerActive) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF999999), RoundedCornerShape(3.dp))) {
                                         Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFFADFE8), Color.White, 8.dp.toPx()) }
                                         // Shows the lasso/selection area in blue so the active selection is visible at a glance.
                                         val selThumb = remember(s.hasSelection, s.thumbnailRevision) { if (s.hasSelection) cb.selectionThumbnail()?.asImageBitmap() else null }
@@ -1461,15 +1480,19 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             vectorItems.asReversed().forEach { v ->
                                 val vSelected = v.active && s.activeTool.startsWith("vector") && !s.selectionLayerActive
                                 Row(
-                                    Modifier.fillMaxWidth().height(68.dp).background(if (vSelected) layerSelectedColor else layerRowColor)
+                                    Modifier.fillMaxWidth().height(70.dp).background(if (vSelected) layerSelectedColor else layerRowColor)
                                         .clickable { cb.vectorLayerAction(v.index, 0); vTick++ }.padding(5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     // ibis: a vector layer's thumbnail carries a small shapes badge, so it reads differently from raster layers.
-                                    Box(Modifier.size(width = 48.dp, height = 58.dp).clip(RoundedCornerShape(4.dp)).border(if (vSelected) 2.dp else 1.dp, if (vSelected) theme.colors.accent else Color(0xFF9A9A9A), RoundedCornerShape(4.dp))) {
+                                    Box(Modifier.size(width = 49.dp, height = 63.dp).clip(RoundedCornerShape(3.dp)).border(if (vSelected) 2.dp else 1.dp, if (vSelected) theme.colors.accent else Color(0xFF9A9A9A), RoundedCornerShape(3.dp))) {
                                         Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 8.dp.toPx()) }
-                                        Box(Modifier.align(Alignment.Center).size(34.dp).clip(RoundedCornerShape(17.dp)).clickable { cb.vectorLayerAction(v.index, 1); vTick++ }, contentAlignment = Alignment.Center) {
-                                            MonoIcon(if (v.visible) "eye" else "eye_off", Modifier.size(24.dp), 1.8.dp, AppUiThemePalette.icon)
+                                        // Live preview of the layer's shapes (redrawn whenever the panel opens or the artwork changes).
+                                        val vThumb = remember(vTick, s.thumbnailRevision, s.openPopover, v.index, v.objectCount) { cb.vectorLayerThumbnail(v.index)?.asImageBitmap() }
+                                        if (vThumb != null) Image(vThumb, null, Modifier.fillMaxSize().alpha(if (v.visible) 1f else 0.35f), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
+                                        // The eye sits in the corner so it no longer covers the drawing.
+                                        Box(Modifier.align(Alignment.TopEnd).padding(1.dp).size(22.dp).clip(RoundedCornerShape(11.dp)).background(Color(0xB3FFFFFF)).clickable { cb.vectorLayerAction(v.index, 1); vTick++ }, contentAlignment = Alignment.Center) {
+                                            MonoIcon(if (v.visible) "eye" else "eye_off", Modifier.size(16.dp), 1.5.dp, AppUiThemePalette.icon)
                                         }
                                         Canvas(Modifier.align(Alignment.BottomStart).padding(2.dp).size(18.dp)) {
                                             drawRoundRect(Color(0xFFFFFFFF), cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()))
@@ -1497,17 +1520,134 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                 }
                                 Box(Modifier.fillMaxWidth().height(1.dp).background(layerDivider))
                             }
-                            s.layers.asReversed().forEach { layer ->
+                            val layerById = s.layers.associateBy { it.id }
+                            val panelRows: List<PanelRow> = if (s.panelRows.isNotEmpty()) s.panelRows else s.layers.asReversed().map { PanelLayerRow(it.id, 0, -1) }
+                            val hasFolders = panelRows.any { it is PanelFolderRow }
+                            val dIdx = panelRows.indexOfFirst { (it is PanelLayerRow && it.layerId == dragId) || (it is PanelFolderRow && "folder${it.ordinal}" == dragId) }
+                            val lastIdx = panelRows.size - 1
+                            // How many rows the dragged layer has passed; the rows it passes slide out of its way, like ibis.
+                            // Real heights (a folder row is shorter than a layer row) decide which row the finger is over.
+                            val folderPx = rowPx   // folder rows are as tall as layer rows
+                            fun rowH(r: PanelRow) = if (r is PanelFolderRow) folderPx else rowPx
+                            val movedRows = when {
+                                dIdx < 0 -> 0
+                                !hasFolders -> kotlin.math.round(dragY / rowPx).toInt().coerceIn(-dIdx, lastIdx - dIdx)
+                                else -> {
+                                    var t = dIdx; var acc = 0f
+                                    if (dragY > 0f) { while (t < lastIdx && dragY > acc + rowH(panelRows[t + 1]) / 2f) { acc += rowH(panelRows[t + 1]); t++ } }
+                                    else { while (t > 0 && -dragY > acc + rowH(panelRows[t - 1]) / 2f) { acc += rowH(panelRows[t - 1]); t-- } }
+                                    t - dIdx
+                                }
+                            }
+                            // With folders the drop lands relative to the row under the finger: on a folder row = inside it / just above it.
+                            val dropTargetIdx = if (dIdx >= 0 && hasFolders && movedRows != 0) dIdx + movedRows else -1
+                            val dropTarget: PanelRow? = panelRows.getOrNull(dropTargetIdx)
+                            // Leaving a folder downwards drops the layer directly beneath the folder first (above the row that follows it).
+                            val draggedDepth = panelRows.getOrNull(dIdx)?.depth ?: 0
+                            val dropBelow = movedRows > 0 && !(dropTarget != null && dropTarget.depth < draggedDepth)
+                            fun dragShiftPx(): Float = if (hasFolders)
+                                dragY.coerceIn(-(0 until dIdx).sumOf { rowH(panelRows[it]).toDouble() }.toFloat(), (dIdx + 1..lastIdx).sumOf { rowH(panelRows[it]).toDouble() }.toFloat())
+                            else dragY.coerceIn(-dIdx * rowPx, (lastIdx - dIdx) * rowPx)
+                            val movedRowsNow by rememberUpdatedState(movedRows)   // read live inside the drag callbacks
+                            val dropTargetNow by rememberUpdatedState(dropTarget)
+                            val dropBelowNow by rememberUpdatedState(dropBelow)
+                            val hasFoldersNow by rememberUpdatedState(hasFolders)
+                            panelRows.forEachIndexed { i, row ->
+                              if (row is PanelFolderRow) {
+                                key("folder${row.ordinal}") {
+                                    var fMenu by remember { mutableStateOf(false) }
+                                    val fDragging = dragId == "folder${row.ordinal}"
+                                    val folderInk = layerInk
+                                    // Same look as a layer row (like ibis): thumbnail with a folder badge, name, eye, opacity and blend, drag handle.
+                                    Box {
+                                    Row(
+                                        Modifier.fillMaxWidth().height(70.dp).zIndex(if (fDragging) 1f else 0f).graphicsLayer {
+                                            translationY = if (fDragging) dragShiftPx() else 0f
+                                            if (fDragging) { scaleX = 1.03f; scaleY = 1.03f; shadowElevation = 14f }
+                                        }.background(if (i == dropTargetIdx) theme.colors.accent.copy(alpha = 0.35f) else layerRowColor)
+                                            .drawBehind { for (k in 1..row.depth) { val x = (4 + 14 * (k - 1)).dp.toPx(); drawLine(Color(0xFF4A4A4A), Offset(x, 0f), Offset(x, size.height), 2.dp.toPx()) } }
+                                            .pointerInput(row.ordinal) { detectTapGestures(onTap = { cb.folderAction(row.ordinal, 0) }, onLongPress = { fMenu = true }) }
+                                            .padding(start = (5 + 14 * row.depth).dp, top = 5.dp, end = 4.dp, bottom = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(Modifier.size(width = 49.dp, height = 63.dp).clip(RoundedCornerShape(3.dp)).border(1.dp, Color(0xFFAAAAAA), RoundedCornerShape(3.dp))) {
+                                            Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 7.dp.toPx()) }
+                                            Box(Modifier.align(Alignment.BottomStart).padding(2.dp).size(22.dp).background(Color.White, RoundedCornerShape(3.dp)), contentAlignment = Alignment.Center) {
+                                                MonoIcon("folder", Modifier.size(18.dp), 1.4.dp, Color(0xFF333333))
+                                            }
+                                        }
+                                        Box(Modifier.weight(1f).fillMaxHeight().padding(start = 4.dp)) {
+                                            Text(row.name + (if (row.collapsed) "  ▸" else "  ▾"), Modifier.align(Alignment.TopStart), color = folderInk, fontSize = 16.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                            Box(Modifier.align(Alignment.CenterStart).size(36.dp).clip(CircleShape).clickable { cb.folderAction(row.ordinal, 1) }, contentAlignment = Alignment.Center) {
+                                                MonoIcon(if (row.visible) "eye" else "eye_off", Modifier.size(26.dp), 1.8.dp, AppUiThemePalette.icon)
+                                            }
+                                            Column(Modifier.align(Alignment.BottomCenter).padding(start = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                                Text("${(row.opacity * 100).toInt()}%", color = folderInk, fontSize = 15.sp, maxLines = 1)
+                                                Text(row.blendName, color = folderInk, fontSize = 15.sp, maxLines = 1, softWrap = false)
+                                            }
+                                        }
+                                        // Drag handle: moves the whole folder (with its layers) like a layer.
+                                        Box(
+                                            Modifier.size(width = 28.dp, height = 54.dp).pointerInput(row.ordinal, rowPx) {
+                                                detectDragGestures(
+                                                    onDragStart = { dragId = "folder${row.ordinal}"; dragY = 0f },
+                                                    onDrag = { change, amount -> change.consume(); dragY += amount.y },
+                                                    onDragEnd = {
+                                                        val rows = movedRowsNow
+                                                        val target = dropTargetNow
+                                                        dragId = null; dragY = 0f
+                                                        if (rows != 0 && target != null) {
+                                                            when (target) {
+                                                                is PanelFolderRow -> cb.dropFolder(row.ordinal, null, target.ordinal, dropBelowNow)
+                                                                is PanelLayerRow -> cb.dropFolder(row.ordinal, target.layerId, -1, dropBelowNow)
+                                                            }
+                                                        }
+                                                    },
+                                                    onDragCancel = { dragId = null; dragY = 0f }
+                                                )
+                                            },
+                                            contentAlignment = Alignment.Center
+                                        ) { MonoIcon("handle", Modifier.size(20.dp), 1.8.dp, AppUiThemePalette.textSecondary) }
+                                    }
+                                    // Long-press the folder row for its menu.
+                                    DropdownMenu(fMenu, { fMenu = false }) {
+                                        DropdownMenuItem(text = { Text("Rename") }, onClick = { cb.folderAction(row.ordinal, 3); fMenu = false })
+                                        DropdownMenuItem(text = { Text("Duplicate") }, onClick = { cb.folderAction(row.ordinal, 4); fMenu = false })
+                                        DropdownMenuItem(text = { Text("Ungroup (keep layers)") }, onClick = { cb.folderAction(row.ordinal, 5); fMenu = false })
+                                        DropdownMenuItem(text = { Text("Delete folder and layers") }, onClick = { cb.folderAction(row.ordinal, 2); fMenu = false })
+                                    }
+                                    }
+                                    Box(Modifier.fillMaxWidth().height(1.dp).background(layerDivider))
+                                }
+                              } else {
+                                val layer = layerById[(row as PanelLayerRow).layerId]
+                                if (layer != null) key(layer.id) {
                                 val selected = layer.id == s.activeLayerId && !s.selectionLayerActive && !s.activeTool.startsWith("vector")
                                 val dragging = dragId == layer.id
+                                val shiftTarget = when {
+                                    dragging || dIdx < 0 || hasFolders -> 0f
+                                    movedRows > 0 && i > dIdx && i <= dIdx + movedRows -> -rowPx
+                                    movedRows < 0 && i < dIdx && i >= dIdx + movedRows -> rowPx
+                                    else -> 0f
+                                }
+                                // Instant (snap) when no drag is active so the rows don't slide back after the drop reorders the list.
+                                val shift by androidx.compose.animation.core.animateFloatAsState(
+                                    shiftTarget, if (dragId == null) androidx.compose.animation.core.snap() else androidx.compose.animation.core.tween(140), label = "rowShift"
+                                )
                                 Row(
-                                    Modifier.fillMaxWidth().height(68.dp).zIndex(if (dragging) 1f else 0f).graphicsLayer { translationY = if (dragging) dragY else 0f }
-                                        .background(if (selected) layerSelectedColor else layerRowColor).clickable { if (s.activeTool.startsWith("vector")) { vm.update { it.copy(activeTool = "brush") }; cb.setTool("brush") }; cb.selectLayer(layer.id) }
-                                        .padding(start = if (layer.clipped) 14.dp else 5.dp, top = 5.dp, end = 4.dp, bottom = 5.dp),
+                                    Modifier.fillMaxWidth().height(70.dp).zIndex(if (dragging) 1f else 0f).drawBehind {
+                                        // ibis: a vertical line on the left shows which folder(s) this layer belongs to.
+                                        for (k in 1..row.depth) { val x = (4 + 14 * (k - 1)).dp.toPx(); drawLine(Color(0xFF4A4A4A), Offset(x, 0f), Offset(x, size.height), 2.dp.toPx()) }
+                                    }.graphicsLayer {
+                                        translationY = if (dragging) dragShiftPx() else shift
+                                        if (dragging) { scaleX = 1.03f; scaleY = 1.03f; shadowElevation = 14f }
+                                    }
+                                        .background(if (i == dropTargetIdx) theme.colors.accent.copy(alpha = 0.35f) else if (selected) layerSelectedColor else layerRowColor).clickable { if (s.activeTool.startsWith("vector")) { vm.update { it.copy(activeTool = "brush") }; cb.setTool("brush") }; cb.selectLayer(layer.id) }
+                                        .padding(start = (if (layer.clipped) 14.dp else 5.dp) + (14 * row.depth).dp, top = 5.dp, end = 4.dp, bottom = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     val thumb = remember(layer.id, s.thumbnailRevision, s.layers.size) { cb.layerThumbnail(layer.id)?.asImageBitmap() }
-                                    Box(Modifier.size(width = 48.dp, height = 58.dp).clip(RoundedCornerShape(4.dp)).border(if (selected) 2.dp else 1.dp, if (selected) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFFAAAAAA), RoundedCornerShape(4.dp))) {
+                                    Box(Modifier.size(width = 49.dp, height = 63.dp).clip(RoundedCornerShape(3.dp)).border(if (selected) 2.dp else 1.dp, if (selected) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFFAAAAAA), RoundedCornerShape(3.dp))) {
                                         Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 7.dp.toPx()) }
                                         if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
                                     }
@@ -1529,10 +1669,18 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                                 onDragStart = { dragId = layer.id; dragY = 0f },
                                                 onDrag = { change, amount -> change.consume(); dragY += amount.y },
                                                 onDragEnd = {
-                                                    val rows = kotlin.math.round(dragY / rowPx).toInt()
+                                                    val rows = movedRowsNow
                                                     val id = layer.id
                                                     dragId = null; dragY = 0f
-                                                    if (rows != 0) cb.moveLayer(id, -rows)
+                                                    val target = dropTargetNow
+                                                    if (rows != 0) {
+                                                        if (hasFoldersNow && target != null) {
+                                                            when (target) {
+                                                                is PanelFolderRow -> cb.dropLayer(id, null, target.ordinal, dropBelowNow)
+                                                                is PanelLayerRow -> cb.dropLayer(id, target.layerId, -1, dropBelowNow)
+                                                            }
+                                                        } else cb.moveLayer(id, -rows)
+                                                    }
                                                 },
                                                 onDragCancel = { dragId = null; dragY = 0f }
                                             )
@@ -1541,7 +1689,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                     ) { MonoIcon("handle", Modifier.size(20.dp), 1.8.dp, AppUiThemePalette.textSecondary) }
                                 }
                                 Box(Modifier.fillMaxWidth().height(1.dp).background(layerDivider))
-                            }
+                            } } }
                         }
                         // Canvas preview controls; these never toggle or modify an artwork layer.
                         Row(Modifier.fillMaxWidth().background(layerCanvasBar).padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {

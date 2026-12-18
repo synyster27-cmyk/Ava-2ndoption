@@ -1724,3 +1724,9 @@ object LayerTreeRenderer {
         FolderBlendMode.OVERLAY -> LayerBlendMode.OVERLAY
     }
 }
+
+/** Every folder in storage order (children before later siblings); the panel and its callbacks use the index as a stable id. */
+fun LayerTree.folderList(): List<LayerFolder> = buildList {
+    fun visit(nodes: List<LayerNode>) { nodes.forEach { if (it is LayerFolder) { add(it); visit(it.children) } } }
+    visit(roots)
+}

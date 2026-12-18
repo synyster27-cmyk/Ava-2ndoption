@@ -718,6 +718,31 @@ class MainActivity : ComponentActivity() {
             addLayer = { canvas.addPaintLayerAbove(canvas.activeLayerIndex); refreshComposeLayers() },
             deleteLayer = { canvas.deleteLayer(canvas.activeLayerIndex); refreshComposeLayers() },
             duplicateLayer = { canvas.duplicateLayer(canvas.activeLayerIndex); refreshComposeLayers() },
+            addFolder = { if (canvas.createFolder()) info("Folder added around the selected layer.") else info("Select a layer first."); refreshComposeLayers() },
+            dropFolder = { ordinal, targetLayerId, folderOrdinal, below ->
+                val folders = canvas.currentLayerTree().folderList()
+                folders.getOrNull(ordinal)?.let { canvas.dropFolderAt(it, targetLayerId, folders.getOrNull(folderOrdinal), below) }
+                refreshComposeLayers()
+            },
+            dropLayer = { id, targetLayerId, folderOrdinal, below ->
+                canvas.dropLayerAt(id, targetLayerId, canvas.currentLayerTree().folderList().getOrNull(folderOrdinal), below)
+                refreshComposeLayers()
+            },
+            folderAction = { ordinal, action ->
+                val folder = canvas.currentLayerTree().folderList().getOrNull(ordinal)
+                if (folder != null) {
+                    when (action) {
+                        0 -> canvas.toggleFolderCollapsed(folder)
+                        1 -> canvas.setFolderVisible(folder, !folder.visible)
+                        2 -> canvas.deleteFolder(folder)
+                        3 -> showFolderRenameDialog(folder)
+                        4 -> canvas.duplicateFolder(folder)
+                        5 -> canvas.ungroupFolder(folder)
+                    }
+                    refreshComposeLayers()
+                }
+            },
+            addLayerFromCanvas = { if (canvas.addLayerFromCanvas()) info("Layer added from canvas.") else info("Nothing to copy from the canvas."); refreshComposeLayers() },
             mergeDown = { if (canvas.mergeActiveLayerDown()) info("Layers merged successfully.") else info(canvas.lastLayerOperationError.ifBlank { "Merge Down could not be completed." }); refreshComposeLayers() },
             clearLayer = { canvas.clearActiveLayer(); refreshComposeLayers() },
             invertLayer = { if (!canvas.invertActiveLayerColors()) info("Cannot invert this layer while it is locked or unsupported"); refreshComposeLayers() },
@@ -725,6 +750,7 @@ class MainActivity : ComponentActivity() {
                 val doc = canvas.vectorDocument
                 doc.layers.mapIndexed { i, l -> VectorLayerItem(i, l.name, l.visible, l.locked, i == doc.activeLayerIndex, l.objects.size) }
             },
+            vectorLayerThumbnail = { index -> canvas.vectorLayerThumbnail(index, 150, 1.285f) },
             vectorLayerAction = { index, action ->
                 when (action) {
                     0 -> if (canvas.selectVectorLayer(index)) {
@@ -860,8 +886,8 @@ class MainActivity : ComponentActivity() {
                 refreshComposeLayers()
             },
             saveLayerTransparentPng = { saveActiveLayerAsTransparentPng() },
-            selectionThumbnail = { canvas.selectionThumbnail(64) },
-            layerThumbnail = { id -> canvasEditorBridge.layerIndex(id).takeIf { it >= 0 }?.let { canvas.layerThumbnail(it, 64) } },
+            selectionThumbnail = { canvas.selectionThumbnail(150, 1.285f) },
+            layerThumbnail = { id -> canvasEditorBridge.layerIndex(id).takeIf { it >= 0 }?.let { canvas.layerThumbnail(it, 150, 1.285f) } },
             expandSelection = { px -> if (px != 0) canvas.adjustSelectionBounds(px); syncSelectionState(); composeSelectionPanel?.refresh() },
             featherSelection = { radius -> canvas.featherSelection(radius); syncSelectionState(); composeSelectionPanel?.refresh() },
             createSelectionBorder = { width -> canvas.createSelectionBorder(width); syncSelectionState(); composeSelectionPanel?.refresh() },
@@ -1735,6 +1761,13 @@ class MainActivity : ComponentActivity() {
         }
         brushEraserState.brushSettings.preset = style
         canvasEditorBridge.publishTool()
+    }
+
+    private fun showFolderRenameDialog(folder: LayerFolder) {
+        val input = android.widget.EditText(this).apply { setText(folder.name); setSelectAllOnFocus(true); setSingleLine(true) }
+        buildIbisAlertDialog().setTitle("Rename folder").setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("OK") { _, _ -> canvas.renameFolder(folder, input.text.toString()); refreshComposeLayers() }.show()
     }
 
     private fun refreshComposeLayers() {

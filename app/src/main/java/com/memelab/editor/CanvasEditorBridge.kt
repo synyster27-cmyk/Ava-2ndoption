@@ -115,6 +115,29 @@ class CanvasEditorBridge(
         onEvent?.invoke(CanvasEditorEvent.HistoryChanged(canUndo, canRedo, undoLabel, redoLabel))
     }
 
+    /** Panel rows (top first) built from the layer tree: folder headers plus indented layers; hidden children of collapsed folders are skipped. */
+    private fun buildPanelRows(): List<PanelRow> {
+        val tree = canvas.layerTreeModel ?: return emptyList()
+        val folders = tree.folderList()
+        if (folders.isEmpty()) return emptyList()
+        val out = mutableListOf<PanelRow>()
+        fun emit(nodes: List<LayerNode>, depth: Int, parent: Int) {
+            nodes.asReversed().forEach { node ->
+                when (node) {
+                    is LayerLeaf -> out.add(PanelLayerRow(node.layer.stableId, depth, parent))
+                    is LayerFolder -> {
+                        val ordinal = folders.indexOfFirst { it === node }
+                        out.add(PanelFolderRow(ordinal, node.name, node.collapsed, node.visible, depth, parent, node.opacity, when (node.blendMode) { FolderBlendMode.PASS_THROUGH -> "Pass Through"; FolderBlendMode.NORMAL -> "Normal"; FolderBlendMode.MULTIPLY -> "Multiply"; FolderBlendMode.SCREEN -> "Screen"; FolderBlendMode.ADD -> "Add"; FolderBlendMode.DARKEN -> "Darken"; FolderBlendMode.LIGHTEN -> "Lighten"; FolderBlendMode.OVERLAY -> "Overlay" }))
+                        if (!node.collapsed) emit(node.children, depth + 1, ordinal)
+                    }
+                    is AdjustmentLayerNode -> Unit
+                }
+            }
+        }
+        emit(tree.roots, 0, -1)
+        return out
+    }
+
     fun publishDocument() {
         val items = canvas.layers.map { layer ->
             LayerItem(
@@ -133,6 +156,7 @@ class CanvasEditorBridge(
         stateHolder.update {
             it.copy(
                 layers = items,
+                panelRows = buildPanelRows(),
                 soloMode = canvas.soloMode,
                 hasSelection = canvas.hasActiveSelection(),
                 activeLayerId = activeId ?: "",

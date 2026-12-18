@@ -483,10 +483,16 @@ class VectorDocument {
     }
 
     fun render(canvas: Canvas) {
-        layers.forEach { layer ->
+        layers.forEach { layer -> if (layer.visible) drawLayer(canvas, layer) }
+    }
 
-            if (!layer.visible) return@forEach
+    /** Draws one layer on its own (ignores its visibility), used for the Layer panel thumbnail. */
+    fun renderLayer(canvas: Canvas, index: Int) {
+        layers.getOrNull(index)?.let { drawLayer(canvas, it) }
+    }
 
+    private fun drawLayer(canvas: Canvas, layer: VectorLayer) {
+        run {
             val save = canvas.save()
 
             val layerAlpha = (
