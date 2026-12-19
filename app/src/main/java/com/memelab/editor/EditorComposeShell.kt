@@ -271,6 +271,8 @@ data class EditorShellCallbacks(
     val rasterizeLayer: () -> Unit = {},
     val saveLayerTransparentPng: () -> Unit = {},
     val layerThumbnail: (String) -> android.graphics.Bitmap? = { null },
+    // Big preview in the Layer window: the whole artwork (visible layers only) at the paper's shape.
+    val layerPreview: () -> android.graphics.Bitmap? = { null },
     val selectionThumbnail: () -> android.graphics.Bitmap? = { null },
     val expandSelection: (Int) -> Unit = {},
     val featherSelection: (Int) -> Unit = {},
@@ -293,7 +295,7 @@ data class EditorShellCallbacks(
 
 @Composable
 fun AvaEditorShell(viewModel: EditorViewModel, callbacks: EditorShellCallbacks = EditorShellCallbacks(), transformDock: @Composable () -> Unit = {}, canvasContent: @Composable BoxScope.() -> Unit) {
-    ProvideAvaTheme(AppUiThemePalette.activeTheme) { AvaEditorShellContent(viewModel, callbacks, transformDock, canvasContent) }
+    ProvideAvaTheme(AppUiThemePalette.activeTheme) { ProvideButtonHints { AvaEditorShellContent(viewModel, callbacks, transformDock, canvasContent) } }
 }
 
 @Composable
@@ -606,7 +608,7 @@ private fun AvaEditorShellContent(viewModel: EditorViewModel, callbacks: EditorS
             }
             Spacer(Modifier.weight(1f))
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                listOf("view" to EditorPopover.VIEW, "selection" to EditorPopover.SELECTION, "stabilizer" to EditorPopover.STABILIZER, "shape" to EditorPopover.SHAPE, "ruler" to EditorPopover.RULER, "material" to EditorPopover.MATERIAL).forEach { (icon, pop) -> ChromeButton(icon, s.openPopover == pop, size = btn) { vm.toggle(pop) } }
+                listOf("view" to EditorPopover.VIEW, "selection" to EditorPopover.SELECTION, "stabilizer" to EditorPopover.STABILIZER, "shape" to EditorPopover.SHAPE, "ruler" to EditorPopover.RULER, "material" to EditorPopover.MATERIAL).forEach { (icon, pop) -> ChromeButton(icon, s.openPopover == pop, description = hintLabel(icon), size = btn) { vm.toggle(pop) } }
             }
         }
     }
@@ -744,9 +746,9 @@ private fun AvaEditorShellContent(viewModel: EditorViewModel, callbacks: EditorS
 @Composable private fun RowScope.BottomItem(active: Boolean, description: String, onClick: () -> Unit, content: @Composable BoxScope.() -> Unit) {
     val matteDock = AppUiThemePalette.activeTheme.matteLayout
     if (matteDock) {
-        AvaIconButton(selected = active, modifier = Modifier.size(48.dp).semantics { contentDescription = description }, onClick = onClick, content = content)
+        AvaIconButton(selected = active, modifier = Modifier.size(48.dp).buttonHint(description).semantics { contentDescription = description }, onClick = onClick, content = content)
     } else {
-        Box(Modifier.weight(1f).fillMaxHeight().background(if (active) Color(0x33FFFFFF) else Color.Transparent).semantics { contentDescription = description }.clickable(onClick = onClick), contentAlignment = Alignment.Center, content = content)
+        Box(Modifier.weight(1f).fillMaxHeight().background(if (active) Color(0x33FFFFFF) else Color.Transparent).buttonHint(description).semantics { contentDescription = description }.clickable(onClick = onClick), contentAlignment = Alignment.Center, content = content)
     }
 }
 
@@ -911,7 +913,7 @@ fun FloatingHudBadge(text: String, modifier: Modifier = Modifier) {
     }
     Box(Modifier.size(size).clip(shape).background(bg)
         .then(if (matte && active) Modifier.border(1.dp, theme.colors.accent, shape) else Modifier)
-        .semantics { contentDescription = description }.clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
+        .buttonHint(description).semantics { contentDescription = description }.clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
         MonoIcon(icon, Modifier.size(size * (if (matte) 0.62f else 0.76f)), 1.8.dp, if (active && matte) theme.colors.accent else if (active) AppUiThemePalette.textPrimary else if (enabled) AppUiThemePalette.icon else AppUiThemePalette.textSecondary)
     }
 }
@@ -1084,7 +1086,7 @@ private fun MatIconPill(description: String, onClick: () -> Unit) {
         Modifier.size(36.dp).clip(CircleShape)
             .background(Color.White.copy(alpha = 0.08f))
             .border(1.dp, c.hairlineStrong, CircleShape)
-            .clickable(onClick = onClick).semantics { contentDescription = description },
+            .buttonHint(description).clickable(onClick = onClick).semantics { contentDescription = description },
         contentAlignment = Alignment.Center
     ) {
         val tint = c.textPrimary
@@ -1410,23 +1412,34 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                 var selMenu by remember { mutableStateOf(false) }
                 var vTick by remember { mutableIntStateOf(0) }
                 var addMenu by remember { mutableStateOf(false) }
-                // Proportions copied from ibis: left ~25%, layer list ~65%, tool strip ~10%. Thumbnails take ~30% of a row's width.
+                // Proportions measured from ibis: left ~30%, layer list ~60%, tool strip ~10%. Row thumbnails are ~24% of the list, so the big preview is about 2x a thumbnail's width.
                 // The thumbnail bitmaps are rendered in a 1 : 1.285 box (see layerThumbnail in MainActivity), so keep that aspect here.
                 val cfgLayer = androidx.compose.ui.platform.LocalConfiguration.current
                 val layerPanelW = minOf(cfgLayer.screenWidthDp.dp - 8.dp, 560.dp) - 8.dp
-                val listW = (layerPanelW - 6.dp) * 0.65f
-                val thumbW = (listW * 0.30f).coerceIn(52.dp, 110.dp)
+                val listW = (layerPanelW - 6.dp) * 0.60f
+                val thumbW = (listW * 0.24f).coerceIn(44.dp, 110.dp)
                 val thumbH = thumbW * 1.285f
                 val rowDp = thumbH + 10.dp   // thumbnail + the rows' 5 dp top/bottom padding
                 val rowPx = with(LocalDensity.current) { (rowDp + 1.dp).toPx() }   // row + 1 dp divider
                 val panelHeight = (cfgLayer.screenHeightDp * 0.46f).dp.coerceIn(300.dp, 480.dp)
                 Row(Modifier.fillMaxWidth().height(panelHeight), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     // Left: preview + layer actions
-                    Column(Modifier.weight(0.25f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(if (matte) theme.colors.workspace else Color.Black)) {
-                        Box(Modifier.weight(1f).fillMaxWidth().background(layerToolbar).padding(2.dp), contentAlignment = Alignment.Center) {
-                            Canvas(Modifier.fillMaxSize().clip(RoundedCornerShape(3.dp))) { drawChecker(Color(0xFFF2F2F2), Color(0xFFD5D5D5), 8.dp.toPx()) }
-                            val preview = remember(active?.id, s.thumbnailRevision, s.layers.size) { active?.let { a -> cb.layerThumbnail(a.id)?.asImageBitmap() } }
-                            if (preview != null) Image(preview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
+                    Column(Modifier.weight(0.30f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(if (matte) theme.colors.workspace else Color.Black)) {
+                        // Paper sits at the bottom of the preview box with dark space above, like ibis.
+                        Box(Modifier.weight(1f).fillMaxWidth().background(layerToolbar), contentAlignment = Alignment.BottomCenter) {
+                            val preview = remember(s.layers, s.thumbnailRevision, vTick, s.paperMode) { cb.layerPreview()?.asImageBitmap() }
+                            if (preview != null) {
+                                // Whole artwork (hidden layers stay out), paper's size, selected Background swatch: like ibis.
+                                val pMode = s.paperMode.coerceIn(0, 3)
+                                Box(Modifier.aspectRatio(preview.width.toFloat() / preview.height.toFloat()).clip(RoundedCornerShape(3.dp))) {
+                                    when (pMode) {
+                                        1 -> Canvas(Modifier.fillMaxSize()) { drawChecker(Color.White, Color(0xFFD0D0D0), 8.dp.toPx()) }
+                                        2 -> Canvas(Modifier.fillMaxSize()) { drawChecker(Color(0xFF5A5A5A), Color(0xFF3C3C3C), 8.dp.toPx()) }
+                                        else -> Box(Modifier.fillMaxSize().background(Color.White))
+                                    }
+                                    Image(preview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.FillBounds)
+                                }
+                            }
                         }
                         Row(Modifier.fillMaxWidth().padding(top = 3.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                             // ibis: "+" adds a layer straight away; the second button opens the layer-type menu.
@@ -1451,8 +1464,10 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                         }
                     }
                     // Middle: selection layer + layers (top first) + background swatches — laid out like ibis Paint
-                    Column(Modifier.weight(0.65f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(layerPanelColor)) {
+                    Column(Modifier.weight(0.60f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(layerPanelColor)) {
                         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                            // ibis leaves an empty dark band above the Selection Layer row.
+                            Spacer(Modifier.fillMaxWidth().height(thumbH * 0.8f).background(Color(0xFF5A5A5A)))
                             Box {
                                 Row(
                                     Modifier.fillMaxWidth().height(rowDp).background(if (s.selectionLayerActive) layerSelectedColor else layerRowColor)
@@ -1498,10 +1513,6 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                         // Live preview of the layer's shapes (redrawn whenever the panel opens or the artwork changes).
                                         val vThumb = remember(vTick, s.thumbnailRevision, s.openPopover, v.index, v.objectCount) { cb.vectorLayerThumbnail(v.index)?.asImageBitmap() }
                                         if (vThumb != null) Image(vThumb, null, Modifier.fillMaxSize().alpha(if (v.visible) 1f else 0.35f), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
-                                        // The eye sits in the corner so it no longer covers the drawing.
-                                        Box(Modifier.align(Alignment.TopEnd).padding(1.dp).size(22.dp).clip(RoundedCornerShape(11.dp)).background(Color(0xB3FFFFFF)).clickable { cb.vectorLayerAction(v.index, 1); vTick++ }, contentAlignment = Alignment.Center) {
-                                            MonoIcon(if (v.visible) "eye" else "eye_off", Modifier.size(16.dp), 1.5.dp, AppUiThemePalette.icon)
-                                        }
                                         Canvas(Modifier.align(Alignment.BottomStart).padding(2.dp).size(18.dp)) {
                                             drawRoundRect(Color(0xFFFFFFFF), cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()))
                                             drawCircle(Color(0xFF222222), radius = size.width * .17f, center = androidx.compose.ui.geometry.Offset(size.width * .32f, size.height * .32f))
@@ -1510,9 +1521,13 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                             drawRect(Color(0xFF222222), androidx.compose.ui.geometry.Offset(size.width * .12f, size.height * .6f), androidx.compose.ui.geometry.Size(size.width * .3f, size.height * .26f))
                                         }
                                     }
-                                    Column(Modifier.weight(1f).fillMaxHeight().padding(start = 6.dp), verticalArrangement = Arrangement.SpaceBetween) {
-                                        Text(v.name, color = layerInk, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                        Text("Vector · ${v.objectCount} shape" + (if (v.objectCount == 1) "" else "s") + (if (v.locked) " · locked" else ""), color = layerInk, fontSize = 12.sp, maxLines = 1)
+                                    // Same layout as a raster row: name top-left, eye mid-left, shape count at the bottom.
+                                    Box(Modifier.weight(1f).fillMaxHeight().padding(start = 4.dp)) {
+                                        Text(v.name, Modifier.align(Alignment.TopStart), color = layerInk, fontSize = 17.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                        Box(Modifier.align(Alignment.CenterStart).size(36.dp).clip(CircleShape).buttonHint("Show / hide layer").clickable { cb.vectorLayerAction(v.index, 1); vTick++ }, contentAlignment = Alignment.Center) {
+                                            MonoIcon(if (v.visible) "eye" else "eye_off", Modifier.size(28.dp), 1.8.dp, AppUiThemePalette.icon)
+                                        }
+                                        Text("Vector · ${v.objectCount} shape" + (if (v.objectCount == 1) "" else "s") + (if (v.locked) " · locked" else ""), Modifier.align(Alignment.BottomStart), color = layerInk, fontSize = 13.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                     }
                                     var vMenu by remember { mutableStateOf(false) }
                                     Box {
@@ -1587,16 +1602,16 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                         Box(Modifier.weight(1f).fillMaxHeight().padding(start = 4.dp)) {
                                             Text(row.name + (if (row.collapsed) "  ▸" else "  ▾"), Modifier.align(Alignment.TopStart), color = folderInk, fontSize = 17.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                             Box(Modifier.align(Alignment.CenterStart).size(36.dp).clip(CircleShape).clickable { cb.folderAction(row.ordinal, 1) }, contentAlignment = Alignment.Center) {
-                                                MonoIcon(if (row.visible) "eye" else "eye_off", Modifier.size(26.dp), 1.8.dp, AppUiThemePalette.icon)
+                                                MonoIcon(if (row.visible) "eye" else "eye_off", Modifier.size(28.dp), 1.8.dp, AppUiThemePalette.icon)
                                             }
                                             Column(Modifier.align(Alignment.BottomCenter).padding(start = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                                Text("${(row.opacity * 100).toInt()}%", color = folderInk, fontSize = 15.sp, maxLines = 1)
-                                                Text(row.blendName, color = folderInk, fontSize = 15.sp, maxLines = 1, softWrap = false)
+                                                Text("${(row.opacity * 100).toInt()}%", color = folderInk, fontSize = 17.sp, maxLines = 1)
+                                                Text(row.blendName, color = folderInk, fontSize = 17.sp, maxLines = 1, softWrap = false)
                                             }
                                         }
                                         // Drag handle: moves the whole folder (with its layers) like a layer.
                                         Box(
-                                            Modifier.size(width = 32.dp, height = rowDp - 10.dp).pointerInput(row.ordinal, rowPx) {
+                                            Modifier.size(width = 36.dp, height = rowDp - 10.dp).pointerInput(row.ordinal, rowPx) {
                                                 detectDragGestures(
                                                     onDragStart = { dragId = "folder${row.ordinal}"; dragY = 0f },
                                                     onDrag = { change, amount -> change.consume(); dragY += amount.y },
@@ -1615,7 +1630,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                                 )
                                             },
                                             contentAlignment = Alignment.Center
-                                        ) { MonoIcon("handle", Modifier.size(20.dp), 1.8.dp, AppUiThemePalette.textSecondary) }
+                                        ) { MonoIcon("handle", Modifier.size(24.dp), 2.dp, Color(0xFF7C7C7C)) }
                                     }
                                     // Long-press the folder row for its menu.
                                     DropdownMenu(fMenu, { fMenu = false }) {
@@ -1662,17 +1677,17 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                     // ibis: name top-left, eye mid-left, opacity over blend mode in the middle, drag handle at the right
                                     Box(Modifier.weight(1f).fillMaxHeight().padding(start = 4.dp)) {
                                         Text(layer.name, Modifier.align(Alignment.TopStart), color = layerInk, fontSize = 17.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                        Box(Modifier.align(Alignment.CenterStart).size(36.dp).clip(CircleShape).clickable { cb.layerVisibility(layer.id) }, contentAlignment = Alignment.Center) {
-                                            MonoIcon(if (layer.visible) "eye" else "eye_off", Modifier.size(26.dp), 1.8.dp, AppUiThemePalette.icon)
+                                        Box(Modifier.align(Alignment.CenterStart).size(36.dp).clip(CircleShape).buttonHint("Show / hide layer").clickable { cb.layerVisibility(layer.id) }, contentAlignment = Alignment.Center) {
+                                            MonoIcon(if (layer.visible) "eye" else "eye_off", Modifier.size(28.dp), 1.8.dp, AppUiThemePalette.icon)
                                         }
                                         Column(Modifier.align(Alignment.BottomCenter).padding(start = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("${(layer.opacity * 100).toInt()}%", color = layerInk, fontSize = 16.sp, maxLines = 1)
-                                            Text(layer.blendMode, color = layerInk, fontSize = 16.sp, maxLines = 1, softWrap = false)
+                                            Text("${(layer.opacity * 100).toInt()}%", color = layerInk, fontSize = 17.sp, maxLines = 1)
+                                            Text(layer.blendMode, color = layerInk, fontSize = 17.sp, maxLines = 1, softWrap = false)
                                         }
                                     }
                                     // Drag handle: drag up/down to reorder; releases by whole rows.
                                     Box(
-                                        Modifier.size(width = 32.dp, height = rowDp - 10.dp).pointerInput(layer.id, rowPx) {
+                                        Modifier.size(width = 36.dp, height = rowDp - 10.dp).pointerInput(layer.id, rowPx) {
                                             detectDragGestures(
                                                 onDragStart = { dragId = layer.id; dragY = 0f },
                                                 onDrag = { change, amount -> change.consume(); dragY += amount.y },
@@ -1694,7 +1709,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                                             )
                                         },
                                         contentAlignment = Alignment.Center
-                                    ) { MonoIcon("handle", Modifier.size(20.dp), 1.8.dp, AppUiThemePalette.textSecondary) }
+                                    ) { MonoIcon("handle", Modifier.size(24.dp), 2.dp, Color(0xFF7C7C7C)) }
                                 }
                                 Box(Modifier.fillMaxWidth().height(1.dp).background(layerDivider))
                             } } }
@@ -1706,7 +1721,7 @@ private fun MaterialPlacementDock(s: EditorUiState, vm: EditorViewModel, cb: Edi
                             val sel = s.paperMode.coerceIn(0, 3)
                             Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                 (0..3).forEach { i ->
-                                    Box(Modifier.size(30.dp).border(if (sel == i) 2.dp else 1.dp, if (sel == i) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF777777)).clickable { vm.update { it.copy(paperMode = i) }; cb.setPaperMode(i) }) {
+                                    Box(Modifier.size(30.dp).border(if (sel == i) 2.dp else 1.dp, if (sel == i) theme.colors.accent else if (matte) theme.colors.hairlineStrong else Color(0xFF777777)).buttonHint(listOf("White background", "Transparent (light)", "Transparent (dark)", "Paper canvas")[i]).clickable { vm.update { it.copy(paperMode = i) }; cb.setPaperMode(i) }) {
                                         when (i) {
                                             0 -> Box(Modifier.fillMaxSize().background(Color.White))
                                             1 -> Canvas(Modifier.fillMaxSize()) { drawChecker(Color.White, Color(0xFFD0D0D0), 6.dp.toPx()) }
@@ -1858,7 +1873,7 @@ private val IbisTools = listOf(
 }
 
 @Composable private fun PanelIcon(name: String, description: String, active: Boolean = false, box: Dp = 36.dp, onClick: () -> Unit) {
-    Box(Modifier.size(box).clip(CircleShape).background(if (active) Color(0x40FFFFFF) else Color.Transparent).semantics { contentDescription = description }.clickable(onClick = onClick), contentAlignment = Alignment.Center) { MonoIcon(name, Modifier.size(box * 0.68f), 1.8.dp) }
+    Box(Modifier.size(box).clip(CircleShape).background(if (active) Color(0x40FFFFFF) else Color.Transparent).buttonHint(description).semantics { contentDescription = description }.clickable(onClick = onClick), contentAlignment = Alignment.Center) { MonoIcon(name, Modifier.size(box * 0.68f), 1.8.dp) }
 }
 
 @Composable private fun MenuDivider() {

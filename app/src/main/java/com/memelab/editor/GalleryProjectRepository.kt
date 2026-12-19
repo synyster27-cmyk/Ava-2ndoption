@@ -71,9 +71,14 @@ class GalleryProjectRepository(private val store: GalleryStore) : EditableProjec
                 return false
             }
 
-            val composite = runCatching { canvas.renderComposite() }.getOrNull()
+            // Small, direct render first (cannot run out of memory on big canvases); full composite only as a fallback.
+            val composite = runCatching { canvas.renderThumbnail(480) }
+                .onFailure { AvaDiagnostics.record("GalleryProjectRepository", "Thumbnail render failed", it) }.getOrNull()
+                ?: runCatching { canvas.renderComposite() }.getOrNull()
+            if (composite == null) AvaDiagnostics.record("GalleryProjectRepository", "No thumbnail could be rendered", IllegalStateException("composite is null"))
             try {
-                runCatching { store.finishSave(id, composite) }
+                runCatching { store.finishSave(id, composite, canvas.documentWidth, canvas.documentHeight) }
+                    .onFailure { AvaDiagnostics.record("GalleryProjectRepository", "Thumbnail save failed", it) }
             } finally {
                 composite?.takeUnless { it.isRecycled }?.recycle()
             }

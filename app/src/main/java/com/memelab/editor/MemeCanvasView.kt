@@ -465,6 +465,8 @@ class MemeCanvasView(context: Context) : View(context) {
     var vectorVertexEdit: Boolean = false
     /** ibisPaint-like vector handle behavior: SMOOTH, NORMAL, or ANGULAR. */
     var vectorHandleMode: String = "SMOOTH"
+    /** ibis-style lines hide their Bézier handles; turn this on to show and drag them anyway. */
+    var vectorShowHandles: Boolean = false
     var vectorEraserMode: String = "Entire Line"
     var vectorEraserSize: Float = 18f
     private var vectorDragStartX = 0f
@@ -2184,34 +2186,95 @@ class MemeCanvasView(context: Context) : View(context) {
     /** Changes whenever the selection mask's pixels change (used to refresh the Selection Layer thumbnail only when needed). */
     fun selectionMaskGeneration(): Int = selectionMask?.takeUnless { it.isRecycled }?.generationId ?: 0
     private var antsMask: Bitmap? = null
+    /**
+     * Builds the selection outline as CONNECTED closed loops (not one tiny contour per pixel edge).
+     * A dash pattern restarts at the beginning of every contour, so with one contour per pixel edge every
+     * segment sat at the same dash position and the whole outline flipped black/white together (the "blink").
+     * With long continuous loops the dashes really travel along the outline, so it crawls smoothly.
+     */
     private fun rebuildAntsPath(mask: Bitmap): Path {
         val w = mask.width; val h = mask.height
         val bytes = ByteArray(mask.rowBytes * h)
         mask.copyPixelsToBuffer(ByteBuffer.wrap(bytes))
         val rb = mask.rowBytes
         fun on(x: Int, y: Int): Boolean = x in 0 until w && y in 0 until h && (bytes[y * rb + x].toInt() and 255) >= 128
-        val path = Path()
+        val stride = w + 1
+        // Directed boundary edges, clockwise around every selected pixel (vertex id = y * stride + x).
+        var cap = 4096
+        var from = IntArray(cap); var to = IntArray(cap); var n = 0
+        fun add(x0: Int, y0: Int, x1: Int, y1: Int) {
+            if (n == cap) { cap *= 2; from = from.copyOf(cap); to = to.copyOf(cap) }
+            from[n] = y0 * stride + x0; to[n] = y1 * stride + x1; n++
+        }
         for (y in 0 until h) for (x in 0 until w) {
             if (!on(x, y)) continue
-            if (!on(x - 1, y)) { path.moveTo(x.toFloat(), y.toFloat()); path.lineTo(x.toFloat(), y + 1f) }
-            if (!on(x + 1, y)) { path.moveTo(x + 1f, y.toFloat()); path.lineTo(x + 1f, y + 1f) }
-            if (!on(x, y - 1)) { path.moveTo(x.toFloat(), y.toFloat()); path.lineTo(x + 1f, y.toFloat()) }
-            if (!on(x, y + 1)) { path.moveTo(x.toFloat(), y + 1f); path.lineTo(x + 1f, y + 1f) }
+            if (!on(x, y - 1)) add(x, y, x + 1, y)
+            if (!on(x + 1, y)) add(x + 1, y, x + 1, y + 1)
+            if (!on(x, y + 1)) add(x + 1, y + 1, x, y + 1)
+            if (!on(x - 1, y)) add(x, y + 1, x, y)
+        }
+        val path = Path()
+        if (n == 0) return path
+        // Sorted (startVertex, edgeIndex) pairs so the edges leaving a vertex can be found by binary search.
+        val order = LongArray(n) { (from[it].toLong() shl 32) or it.toLong() }
+        order.sort()
+        val used = BooleanArray(n)
+        fun firstAt(vertex: Int): Int {
+            val key = vertex.toLong() shl 32
+            var lo = 0; var hi = n
+            while (lo < hi) { val mid = (lo + hi) ushr 1; if (order[mid] < key) lo = mid + 1 else hi = mid }
+            return lo
+        }
+        for (e0 in 0 until n) {
+            if (used[e0]) continue
+            used[e0] = true
+            path.moveTo((from[e0] % stride).toFloat(), (from[e0] / stride).toFloat())
+            var cur = e0
+            while (true) {
+                val end = to[cur]
+                var next = -1
+                var k = firstAt(end)
+                while (k < n && (order[k] ushr 32).toInt() == end) {
+                    val idx = (order[k] and 0xFFFFFFFFL).toInt()
+                    if (!used[idx]) { next = idx; break }
+                    k++
+                }
+                // Only emit a vertex where the outline turns; straight runs stay one long segment.
+                if (next == -1 || (to[next] - from[next]) != (to[cur] - from[cur])) {
+                    path.lineTo((end % stride).toFloat(), (end / stride).toFloat())
+                }
+                if (next == -1) break
+                used[next] = true; cur = next
+            }
+            path.close()
         }
         return path
     }
+    private val antsBounds = RectF()
     private fun drawSelectionBoundary(canvas: Canvas) {
         val mask = selectionMask?.takeUnless { it.isRecycled } ?: return
         if (mask.width.toLong() * mask.height > 30_000_000L) return
         if (antsPath == null || antsMask !== mask || antsGeneration != mask.generationId) {
             antsPath = rebuildAntsPath(mask); antsMask = mask; antsGeneration = mask.generationId
+            antsPath?.computeBounds(antsBounds, true)
         }
         val path = antsPath ?: return
         val sc = canvasScale().coerceAtLeast(0.01f)
+        // While a finger drags the lifted selection in the Transform workspace, the full pixel-staircase outline
+        // is re-rasterised every frame (laggy). Show just its bounding box meanwhile; the real ants return on release.
+        if (fingersDown && liftedLayer != null) {
+            selectionMarchingPaint.strokeWidth = 1.5f / sc
+            selectionMarchingPaint.pathEffect = null
+            selectionMarchingPaint.color = Color.WHITE; canvas.drawRect(antsBounds, selectionMarchingPaint)
+            selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(10f / sc, 10f / sc), 0f)
+            selectionMarchingPaint.color = Color.BLACK; canvas.drawRect(antsBounds, selectionMarchingPaint)
+            selectionMarchingPaint.pathEffect = null
+            return
+        }
         val dash = 10f / sc   // 10 px dash, 10 px gap (screen px) - longer and clearly spaced like ibis
         selectionMarchingPaint.strokeWidth = 1.5f / sc
-        // Slow crawl of exactly 1 screen pixel every 100 ms (10 px/s). Whole-pixel steps keep the thin line crisp; sub-pixel motion made it shimmer.
-        val phase = ((android.os.SystemClock.uptimeMillis() / 100L) % 20L).toFloat() / sc
+        // Slow crawl of exactly 1 screen pixel every 120 ms (about 8 px/s). Whole-pixel steps keep the thin line crisp; sub-pixel motion made it shimmer.
+        val phase = ((android.os.SystemClock.uptimeMillis() / 120L) % 20L).toFloat() / sc
         selectionMarchingPaint.pathEffect = null
         selectionMarchingPaint.color = Color.WHITE; canvas.drawPath(path, selectionMarchingPaint)
         selectionMarchingPaint.pathEffect = DashPathEffect(floatArrayOf(dash, dash), phase)
@@ -2222,7 +2285,7 @@ class MemeCanvasView(context: Context) : View(context) {
             val rb = RectF(); path.computeBounds(rb, true)
             val corners = listOf(documentToScreen(rb.left, rb.top), documentToScreen(rb.right, rb.top), documentToScreen(rb.right, rb.bottom), documentToScreen(rb.left, rb.bottom))
             val pad = 6
-            postInvalidateDelayed(100, corners.minOf { it.x }.toInt() - pad, corners.minOf { it.y }.toInt() - pad, corners.maxOf { it.x }.toInt() + pad, corners.maxOf { it.y }.toInt() + pad)
+            postInvalidateDelayed(120, corners.minOf { it.x }.toInt() - pad, corners.minOf { it.y }.toInt() - pad, corners.maxOf { it.x }.toInt() + pad, corners.maxOf { it.y }.toInt() + pad)
         }
     }
 
@@ -3218,7 +3281,8 @@ class MemeCanvasView(context: Context) : View(context) {
             if (vectorVertexEdit) {
                 val handleLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.rgb(80,170,255); style=Paint.Style.STROKE; strokeWidth=1.4f*u }
                 val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.rgb(255,190,70); style=Paint.Style.FILL }
-                obj.commands.forEachIndexed { index, command ->
+                val showHandles = !obj.autoSmooth || vectorShowHandles
+                if (showHandles) obj.commands.forEachIndexed { index, command ->
                     val anchor = when(command) { is VectorCommand.Move -> PointF(command.x,command.y); is VectorCommand.Line -> PointF(command.x,command.y); is VectorCommand.Quad -> PointF(command.x,command.y); is VectorCommand.Cubic -> PointF(command.x,command.y); VectorCommand.Close -> null }
                     // Like ibis: handles are shown only for the tapped node (and the curve ends touching it).
                     when(command) {
@@ -3295,6 +3359,7 @@ class MemeCanvasView(context: Context) : View(context) {
     }
     private fun nearestVectorHandle(obj: VectorObject, x: Float, y: Float): Triple<Int,Int,Float>? {
         var best: Triple<Int,Int,Float>? = null
+        if (obj.autoSmooth && !vectorShowHandles) return null
         val reach = 20f * resources.displayMetrics.density / canvasScale()
         obj.commands.forEachIndexed { index, command ->
             val handles = when(command) {
@@ -3314,6 +3379,7 @@ class MemeCanvasView(context: Context) : View(context) {
     /** c1 belongs to the previous node and c2 to this one; the partner handle sits across the same node. */
     private fun moveVectorHandle(obj: VectorObject, index: Int, kind: Int, dx: Float, dy: Float) {
         val old = obj.commands.getOrNull(index) ?: return
+        obj.autoSmooth = false   // dragging a handle by hand means manual Bézier control for this line
         if (old is VectorCommand.Quad && kind == 1) obj.commands[index] = old.copy(cx = old.cx + dx, cy = old.cy + dy)
         if (old is VectorCommand.Cubic) {
             val x = (if (kind == 2) old.c1x else old.c2x) + dx
@@ -3356,12 +3422,15 @@ class MemeCanvasView(context: Context) : View(context) {
         }
         val next = obj.commands.getOrNull(index + 1)
         if (next is VectorCommand.Cubic) obj.commands[index + 1] = next.copy(c1x=next.c1x+dx,c1y=next.c1y+dy)
+        // ibis-style: the node is the only control; the curve through it re-smooths itself.
+        if (obj.autoSmooth) obj.autoSmoothHandles()
         invalidate()
     }
     fun addAnchorToSelectedVector(): Boolean {
         val obj = vectorDocument.layers.asSequence().filter { !it.locked }.flatMap { it.objects.asSequence() }.firstOrNull { it.id in selectedVectorIds } ?: return false
         checkpointFor("Add Vector Anchor")
         val index = obj.addAnchorOnLongestLine() ?: return false
+        if (obj.autoSmooth) obj.autoSmoothHandles()
         selectedVectorNodeIndex = index; vectorVertexEdit = true; invalidate(); return true
     }
     fun deleteSelectedVectorAnchor(): Boolean {
@@ -3369,7 +3438,7 @@ class MemeCanvasView(context: Context) : View(context) {
         val index = selectedVectorNodeIndex ?: return false
         checkpointFor("Delete Vector Anchor")
         val changed = obj.deleteAnchor(index)
-        if (changed) { selectedVectorNodeIndex = null; invalidate() }
+        if (changed) { if (obj.autoSmooth) obj.autoSmoothHandles(); selectedVectorNodeIndex = null; invalidate() }
         return changed
     }
     fun convertSelectedVectorAnchorToSmooth(): Boolean = convertSelectedVectorAnchor(true)
@@ -3379,9 +3448,10 @@ class MemeCanvasView(context: Context) : View(context) {
         val index = selectedVectorNodeIndex ?: return false
         checkpointFor(if (smooth) "Smooth Vector Node" else "Corner Vector Node")
         val changed = if (smooth) obj.convertAnchorToSmooth(index) else obj.convertAnchorToCorner(index)
-        if (changed) invalidate()
+        if (changed) { if (obj.autoSmooth) obj.autoSmoothHandles(); invalidate() }
         return changed
     }
+    fun toggleVectorShowHandles(): Boolean { vectorShowHandles = !vectorShowHandles; invalidate(); return vectorShowHandles }
     fun updateVectorHandleMode(mode: String) { vectorHandleMode = mode.uppercase().let { if(it in listOf("SMOOTH","NORMAL","ANGULAR")) it else "SMOOTH" }; invalidate() }
     fun simplifySelectedVector(tolerance: Float = 2.5f): Int {
         var removed=0
@@ -3431,7 +3501,7 @@ class MemeCanvasView(context: Context) : View(context) {
     fun clearVectorSelection() { selectedVectorIds.clear(); vectorActiveVertex=null; vectorActiveHandle=null; selectedVectorNodeIndex=null; invalidate() }
     fun selectAllVectorObjects() { selectedVectorIds.clear(); vectorDocument.layers.forEach { l -> l.objects.filter { it.visible }.forEach { selectedVectorIds.add(it.id) } }; invalidate() }
     fun deleteSelectedVectorObjects(): Boolean { if (selectedVectorIds.isEmpty()) return false; checkpointFor("Delete Vector Objects"); vectorDocument.layers.forEach { it.objects.removeAll { o -> o.id in selectedVectorIds } }; clearVectorSelection(); return true }
-    fun duplicateSelectedVectorObjects(): Int { if (selectedVectorIds.isEmpty()) return 0; checkpointFor("Duplicate Vector Objects"); var count=0; vectorDocument.layers.forEach { layer -> if (!layer.locked) layer.objects.filter { it.id in selectedVectorIds }.toList().forEach { original -> val copy=VectorObject(name=original.name+" copy",commands=original.commands.toMutableList(),style=original.style.copy(),visible=original.visible); copy.commands.indices.forEach { i -> val c=copy.commands[i]; copy.commands[i]=when(c){ is VectorCommand.Move -> c.copy(x=c.x+12,y=c.y+12); is VectorCommand.Line -> c.copy(x=c.x+12,y=c.y+12); is VectorCommand.Quad -> c.copy(cx=c.cx+12,cy=c.cy+12,x=c.x+12,y=c.y+12); is VectorCommand.Cubic -> c.copy(c1x=c.c1x+12,c1y=c.c1y+12,c2x=c.c2x+12,c2y=c.c2y+12,x=c.x+12,y=c.y+12); VectorCommand.Close -> c } }; layer.objects.add(copy); count++ } }; invalidate(); return count }
+    fun duplicateSelectedVectorObjects(): Int { if (selectedVectorIds.isEmpty()) return 0; checkpointFor("Duplicate Vector Objects"); var count=0; vectorDocument.layers.forEach { layer -> if (!layer.locked) layer.objects.filter { it.id in selectedVectorIds }.toList().forEach { original -> val copy=VectorObject(name=original.name+" copy",commands=original.commands.toMutableList(),style=original.style.copy(),visible=original.visible,autoSmooth=original.autoSmooth); copy.commands.indices.forEach { i -> val c=copy.commands[i]; copy.commands[i]=when(c){ is VectorCommand.Move -> c.copy(x=c.x+12,y=c.y+12); is VectorCommand.Line -> c.copy(x=c.x+12,y=c.y+12); is VectorCommand.Quad -> c.copy(cx=c.cx+12,cy=c.cy+12,x=c.x+12,y=c.y+12); is VectorCommand.Cubic -> c.copy(c1x=c.c1x+12,c1y=c.c1y+12,c2x=c.c2x+12,c2y=c.c2y+12,x=c.x+12,y=c.y+12); VectorCommand.Close -> c } }; layer.objects.add(copy); count++ } }; invalidate(); return count }
     fun moveSelectedVectorToFront() { if (selectedVectorIds.isEmpty()) return; checkpointFor("Move Vector Forward"); vectorDocument.layers.forEach { l -> val picked=l.objects.filter { it.id in selectedVectorIds }; l.objects.removeAll { it.id in selectedVectorIds }; l.objects.addAll(picked) }; invalidate() }
     fun moveSelectedVectorToBack() { if (selectedVectorIds.isEmpty()) return; checkpointFor("Move Vector Backward"); vectorDocument.layers.forEach { l -> val picked=l.objects.filter { it.id in selectedVectorIds }; l.objects.removeAll { it.id in selectedVectorIds }; l.objects.addAll(0,picked) }; invalidate() }
     fun transformSelectedVector(scaleFactor: Float = 1f, rotationDegrees: Float = 0f) {
@@ -3650,6 +3720,7 @@ class MemeCanvasView(context: Context) : View(context) {
                         }
                         val created = addVectorPath(commands, VectorStyle(strokeColor=brushColor, fillColor=null, strokeWidth=brushSize, cap=Paint.Cap.ROUND, join=Paint.Join.ROUND), "Vector Pen")
                         // v4_31: like ibis, a freshly drawn shape is selected right away so it can be edited.
+                        if (created != null && points.size > 2) created.autoSmooth = true
                         if (created != null && points.size > 1) onVectorStrokeCommitted?.invoke(created.id)
                     }
                     vectorPenPoints.clear()
@@ -5963,7 +6034,7 @@ class MemeCanvasView(context: Context) : View(context) {
     private fun cloneVectorDocument(source: VectorDocument = vectorDocument): VectorDocument = VectorDocument().also { copy ->
         source.layers.forEach { layer ->
             val cloned = VectorLayer(layer.name, layer.visible, layer.locked, layer.opacity)
-            layer.objects.forEach { obj -> cloned.objects.add(VectorObject(obj.id, obj.name, obj.commands.toMutableList(), obj.style.copy(), obj.visible)) }
+            layer.objects.forEach { obj -> cloned.objects.add(VectorObject(obj.id, obj.name, obj.commands.toMutableList(), obj.style.copy(), obj.visible, obj.autoSmooth)) }
             copy.layers.add(cloned)
         }
         copy.activeLayerIndex = source.activeLayerIndex
@@ -7714,6 +7785,36 @@ class MemeCanvasView(context: Context) : View(context) {
             soloSuspended { drawLayerStack(target, w, h) }
             vectorDocument.render(target)
         }
+    }
+    /**
+     * Gallery thumbnail. Renders straight into a small bitmap (instead of a full-size composite that is scaled down
+     * afterwards) so large canvases cannot run out of memory and silently end up without a preview.
+     */
+    fun renderThumbnail(maxSide: Int = 480): Bitmap? {
+        val w = artwork?.width ?: return null; val h = artwork?.height ?: return null
+        if (w <= 0 || h <= 0) return null
+        val s = minOf(1f, maxSide.toFloat() / maxOf(w, h))
+        val tw = (w * s).toInt().coerceAtLeast(1); val th = (h * s).toInt().coerceAtLeast(1)
+        return Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888).also { out ->
+            val target = Canvas(out)
+            target.scale(tw.toFloat() / w, th.toFloat() / h)
+            when (val paper = canvasPaperPreviewColor) {
+                null -> if (paperMode == 0) target.drawColor(Color.WHITE)
+                else -> target.drawColor(paper)
+            }
+            soloSuspended { drawLayerStack(target, w, h) }
+            vectorDocument.render(target)
+        }
+    }
+    /** Layer-window preview like ibis: the whole artwork (visible layers + vectors, no paper) at the paper's own aspect ratio. */
+    fun compositePreview(width: Int = 360): Bitmap? {
+        val full = renderComposite(includePaper = false) ?: return null
+        val pw = width.coerceAtLeast(1)
+        val ph = (pw.toFloat() * full.height / full.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+        if (full.width <= pw) return full
+        val scaled = Bitmap.createScaledBitmap(full, pw, ph, true)
+        if (scaled !== full && !full.isRecycled) full.recycle()
+        return scaled
     }
     fun clearCanvas() { val b = artwork ?: return; saveUndo("Clear Canvas"); b.eraseColor(Color.TRANSPARENT); invalidateAllCanvasTiles(); invalidate() }
     override fun performClick(): Boolean { super.performClick(); return true }

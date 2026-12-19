@@ -47,8 +47,39 @@ class VectorObject(
     var name: String = "Vector path",
     val commands: MutableList<VectorCommand> = mutableListOf(),
     var style: VectorStyle = VectorStyle(),
-    var visible: Boolean = true
+    var visible: Boolean = true,
+    /** ibis-style line: only the nodes are edited and the curve through them re-smooths itself (no Bézier handles). */
+    var autoSmooth: Boolean = false
 ) {
+
+    /**
+     * Rebuilds every curve handle from the neighbouring nodes (Catmull-Rom, same formula the pen uses), so the line
+     * always passes through its nodes. Nodes next to a straight segment or an end of the line act as corners.
+     */
+    fun autoSmoothHandles() {
+        fun end(i: Int): PointF? = when (val c = commands.getOrNull(i)) {
+            is VectorCommand.Move -> PointF(c.x, c.y)
+            is VectorCommand.Line -> PointF(c.x, c.y)
+            is VectorCommand.Cubic -> PointF(c.x, c.y)
+            else -> null
+        }
+        for (i in 1 until commands.size) {
+            val c = commands[i] as? VectorCommand.Cubic ?: continue
+            val p1 = end(i - 1) ?: continue
+            val p2 = PointF(c.x, c.y)
+            val p0 = if (commands.getOrNull(i - 1) is VectorCommand.Cubic) end(i - 2) ?: p1 else p1
+            val p3 = if (commands.getOrNull(i + 1) is VectorCommand.Cubic) end(i + 1) ?: p2 else p2
+            // Handles never exceed a third of the segment, so sparse nodes can't overshoot.
+            val limit = kotlin.math.hypot(p2.x - p1.x, p2.y - p1.y) / 3f
+            fun clamp(x: Float, y: Float): PointF {
+                val len = kotlin.math.hypot(x, y); val k = if (len > limit && len > 0f) limit / len else 1f
+                return PointF(x * k, y * k)
+            }
+            val h1 = clamp((p2.x - p0.x) / 6f, (p2.y - p0.y) / 6f)
+            val h2 = clamp((p3.x - p1.x) / 6f, (p3.y - p1.y) / 6f)
+            commands[i] = VectorCommand.Cubic(p1.x + h1.x, p1.y + h1.y, p2.x - h2.x, p2.y - h2.y, c.x, c.y)
+        }
+    }
 
     fun toPath(): Path = Path().also { path ->
         commands.forEach { command ->
@@ -612,6 +643,7 @@ class VectorDocument {
                         .put("id", obj.id)
                         .put("name", obj.name)
                         .put("visible", obj.visible)
+                        .put("autoSmooth", obj.autoSmooth)
                         .put("commands", commandsJson)
                         .put("stroke", style.strokeColor)
                         .put("fill", style.fillColor ?: JSONObject.NULL)
@@ -735,7 +767,8 @@ class VectorDocument {
                             obj.optString("name", "Vector path"),
                             commands,
                             style,
-                            obj.optBoolean("visible", true)
+                            obj.optBoolean("visible", true),
+                            obj.optBoolean("autoSmooth", false)
                         )
                     )
                 }

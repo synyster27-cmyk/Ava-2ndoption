@@ -888,6 +888,7 @@ class MainActivity : ComponentActivity() {
             saveLayerTransparentPng = { saveActiveLayerAsTransparentPng() },
             selectionThumbnail = { canvas.selectionThumbnail(240, 1.285f) },
             layerThumbnail = { id -> canvasEditorBridge.layerIndex(id).takeIf { it >= 0 }?.let { canvas.layerThumbnail(it, 240, 1.285f) } },
+            layerPreview = { canvas.compositePreview(360) },
             expandSelection = { px -> if (px != 0) canvas.adjustSelectionBounds(px); syncSelectionState(); composeSelectionPanel?.refresh() },
             featherSelection = { radius -> canvas.featherSelection(radius); syncSelectionState(); composeSelectionPanel?.refresh() },
             createSelectionBorder = { width -> canvas.createSelectionBorder(width); syncSelectionState(); composeSelectionPanel?.refresh() },
@@ -2362,7 +2363,8 @@ class MainActivity : ComponentActivity() {
         val store = galleryStore ?: return true
         if (!::canvas.isInitialized || canvas.layers.isEmpty()) return true
         val target = store.projectFile(id)
-        if (!hasUnsavedChanges && target.exists()) return true
+        // A project saved by an older build may have no gallery preview yet: save once more so it gets one.
+        if (!hasUnsavedChanges && target.exists() && store.thumbFile(id).exists()) return true
         val repository = projectRepository ?: GalleryProjectRepository(store).also { projectRepository = it }
         val saved = repository.save(id, canvas) { syncProjectColorLibraryFromPreferences() }
         if (!saved) return false
@@ -3115,7 +3117,7 @@ class MainActivity : ComponentActivity() {
             text = "VECTOR VERTEX EDIT"; textSize = 12f; setTextColor(Color.DKGRAY); setPadding(0, dp(4), 0, dp(6))
         })
         box.addView(TextView(this).apply {
-            text = "Select a vector stroke first. Drag an anchor node to reshape the path, or drag a Bézier handle to adjust its curve."
+            text = "Select a vector stroke first. Drag a square node and the line follows it, like ibis. Turn on Show Bézier Handles only if you want manual curve handles."
             textSize = 12f; setTextColor(Color.DKGRAY); setPadding(0, 0, 0, dp(8))
         })
         fun action(label: String, run: () -> Unit) {
@@ -3125,6 +3127,9 @@ class MainActivity : ComponentActivity() {
         action("Delete Selected Anchor") { info(if (canvas.deleteSelectedVectorAnchor()) "Anchor deleted." else "Tap an anchor node first, then delete it.") }
         action("Convert Anchor to Smooth") { info(if (canvas.convertSelectedVectorAnchorToSmooth()) "Anchor converted to smooth." else "Select an anchor node first.") }
         action("Convert Anchor to Corner") { info(if (canvas.convertSelectedVectorAnchorToCorner()) "Anchor converted to corner." else "Select an anchor node first.") }
+        action("Show Bézier Handles: ${if (canvas.vectorShowHandles) "ON" else "OFF"}") {
+            info(if (canvas.toggleVectorShowHandles()) "Handles shown. Dragging one switches that line to manual curves." else "Handles hidden. Drag the square nodes only.")
+        }
         val handleModes = arrayOf("SMOOTH", "NORMAL", "ANGULAR")
         action("Cycle Bézier Handle Mode (${canvas.vectorHandleMode})") {
             val next = handleModes[(handleModes.indexOf(canvas.vectorHandleMode).coerceAtLeast(0) + 1) % handleModes.size]

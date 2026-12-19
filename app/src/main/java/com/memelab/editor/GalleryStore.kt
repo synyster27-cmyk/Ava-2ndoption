@@ -96,11 +96,12 @@ class GalleryStore(context: Context) {
      * Called by the editor right after it wrote <id>.ava. Updates the modified date, stores the real
      * canvas size and writes a small thumbnail made from [composite] (the caller keeps ownership of it).
      */
-    @Synchronized fun finishSave(id: String, composite: Bitmap?) {
-        var w = 0
-        var h = 0
+    @Synchronized fun finishSave(id: String, composite: Bitmap?, docWidth: Int = 0, docHeight: Int = 0) {
+        var w = docWidth.coerceAtLeast(0)
+        var h = docHeight.coerceAtLeast(0)
         if (composite != null && !composite.isRecycled && composite.width > 0 && composite.height > 0) {
-            w = composite.width; h = composite.height
+            // A thumbnail is smaller than the canvas, so the real size is passed separately when it is known.
+            if (w == 0 || h == 0) { w = composite.width; h = composite.height }
             writeThumbnail(id, composite)
         }
         val now = System.currentTimeMillis()
